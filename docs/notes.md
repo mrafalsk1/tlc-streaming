@@ -558,10 +558,24 @@ arquivo.
   o stream gravando). Duplicata continua coberta pelo `unique`.
 - `relationships` de `fct_trips_stream.pickup_zone_id` -> `dim_zones.zone_id` (hoje 0 órfãos, faixa
   1..265).
+- `agg_zone_hourly` e `agg_payment_behavior` são `table` reconstruídas do fato a cada build (tabelas
+  pequenas: `group by` inteiro é mais barato e mais simples que rastrear mudanças linha a linha).
+  Dois singulares cobram o contrato: `assert_zone_hourly_grain` falha se um par (hora, zona) repetir;
+  `assert_aggs_match_fact` falha se a soma de `trips` ou de `revenue` dos dois agregados divergir do
+  fato. Os dois foram testados por sabotagem: uma linha duplicada quebrou o de grão, uma linha
+  apagada quebrou o de reconciliação.
+- `accepted_values` em `fct_trips_stream.payment_type` (0..4, medido no Silver: 1=67.327, 2=18.139,
+  0=11.363, 4=1.049, 3=543) faz um código novo quebrar a build em vez de entrar no agregado.
 - Medido no Silver de 100k (98.421 válidos): a 1ª build insere **98.421** linhas; as seguintes fazem
   `MERGE 7` (o rabo do último lote) e a tabela continua **98.421 linhas / 98.421 `trip_id`
-  distintos**. `dbt build`: **15 nós verdes** (1 seed, 2 models, 12 testes — 2 na source Silver, 1
-  singular).
+  distintos**. `agg_zone_hourly`: **3.994 linhas**, 235 zonas, 40 horas, pico de **479 viagens** na
+  zona 79 (Manhattan); `agg_payment_behavior`: **5 linhas** (cartão 68,41% das viagens, 93,0% delas
+  com gorjeta; dinheiro 18,43%, sem gorjeta). Ambos somam **98.421 viagens** e
+  **US$ 3.057.192,10** de receita. `dbt build`: **27 nós verdes** (1 seed, 4 models, 22 testes — 2 na
+  source Silver, 3 singulares).
+- CI (`.github/workflows/ci.yml`): ruff + pytest + `dbt parse` em Python 3.12/JDK 21, sem serviço de
+  banco. `dbt build` não roda no CI porque os modelos leem `silver.*` e o Postgres do runner está
+  vazio (falharia por relação inexistente); a build fica como evidência local.
 - `DBT_SELECT="fct_trips_stream+" make dbt-build` reduz ao fato (não rebuila o seed). O caminho
   normal é `make dbt-build` inteiro; a seleção estreita pressupõe o `dim_zones` já construído (o
   teste de relacionamento depende dele).

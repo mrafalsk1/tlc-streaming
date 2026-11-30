@@ -32,3 +32,36 @@ models:
               arguments:
                 to: ref('dim_zones')
                 field: zone_id
+      - name: payment_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1, 2, 3, 4]
+
+  - name: agg_zone_hourly
+    description: Trips and revenue per pickup zone and hour, rebuilt from the fact on every build.
+    columns:
+      - name: pickup_hour
+        data_tests:
+          - not_null
+      - name: pickup_zone_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_zones')
+                field: zone_id
+      - name: borough
+        data_tests:
+          - not_null
+
+  - name: agg_payment_behavior
+    description: Trips, revenue and tip behaviour per TLC payment_type, rebuilt from the fact.
+    columns:
+      - name: payment_type
+        data_tests:
+          - unique
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [0, 1, 2, 3, 4]

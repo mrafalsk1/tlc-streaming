@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install -r requirements.txt
+
+      # Spark needs a JVM, and the local runs use JDK 21 (Spark 4 does not support JDK 27).
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Lint
+        run: uv run ruff check producer streaming scripts tests
+
+      - name: Tests
+        run: uv run pytest -q
+
+      # There is no database service here: the models read silver.* and the fact depends on it, so a
+      # full `dbt build` would fail on an empty Postgres. CI checks that the project compiles (models,
+      # sources, tests and refs); the build itself is local evidence.
+      - name: dbt parse
+        run: uv run dbt parse --project-dir dbt --profiles-dir dbt

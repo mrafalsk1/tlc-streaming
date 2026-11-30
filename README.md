@@ -1,13 +1,16 @@
 # TLC Streaming — Kafka + Spark Structured Streaming
 
+[![CI](https://github.com/mrafalsk1/tlc-streaming/actions/workflows/ci.yml/badge.svg)](https://github.com/mrafalsk1/tlc-streaming/actions/workflows/ci.yml)
+
 Streaming pipeline over the NYC TLC trip records: a Python producer replays the Parquet files as
 events into Redpanda (Kafka API), Spark Structured Streaming validates and lands them in a Bronze
 (Parquet) and a Silver layer (Postgres), and dbt models the Gold layer on top of Silver.
 
 **Status:** the producer, the Bronze layer, the Silver layer (validation, late filter, idempotent
-upsert, zone window) and the Gold layer (dbt: `dim_zones`, incremental `fct_trips_stream`) are
-running and pass the restart test with zero duplicate `trip_id`; the metrics are next. Numbers and
-diagrams land as they are measured — nothing in this README is estimated.
+upsert, zone window) and the Gold layer (dbt: `dim_zones`, incremental `fct_trips_stream` and the
+`agg_zone_hourly` / `agg_payment_behavior` aggregates) are running and pass the restart test with
+zero duplicate `trip_id`; the metrics are next. Numbers and diagrams land as they are measured —
+nothing in this README is estimated.
 
 ```
 Parquet TLC
@@ -22,7 +25,8 @@ Spark Structured Streaming (10s trigger)                       ← implemented (
         └─ silver.zone_demand_5min: zone x 5-minute window                    ← implemented
    │
    ▼
-dbt (Gold) → dim_zones, fct_trips_stream (incremental by trip_id)  ← implemented
+dbt (Gold) → dim_zones, fct_trips_stream (incremental by trip_id),
+             agg_zone_hourly, agg_payment_behavior              ← implemented
 ```
 
 ## Running it
@@ -207,11 +211,32 @@ boundary rows harmless. A singular test (`assert_fct_covers_silver`) fails the b
 Silver trip at or below that watermark is missing from the fact — the filter is anchored on the
 target, so a row that entered Silver with an older timestamp would otherwise be skipped silently.
 
-Measured on the 100k Silver (98,421 valid trips): the first build inserted **98,421 rows**, the
-second merged **7 rows** (the tail of the last batch) and the table stayed at **98,421 rows /
-98,421 distinct `trip_id`**. `dbt build` reports **15 nodes green** (1 seed, 2 models, 12 data
-tests: 2 on the Silver source, 1 singular, the rest generic). `DBT_SELECT="fct_trips_stream+" make
-dbt-build` narrows the run to the fact.
+The two aggregates are `table` models rebuilt from the fact on every build — the tables are small, so
+a plain `group by` is the cheapest way to stay consistent with the fact:
+
+- `agg_zone_hourly` — trips, revenue, average fare and tip, and tip share per pickup zone and hour,
+  joined to `dim_zones` for the borough.
+- `agg_payment_behavior` — trips, share of trips, revenue, average fare and tip, and share of trips
+  with a tip per TLC `payment_type`.
+
+Two singular tests guard them: `assert_zone_hourly_grain` fails if an (hour, zone) pair repeats, and
+`assert_aggs_match_fact` fails if the aggregates' sum of trips or of revenue drifts from the fact, so
+a join or a filter that drops rows fails the build instead of quietly shrinking the numbers. Both were
+checked by breaking the table on purpose (a duplicated row, then a deleted row) and watching the build
+fail.
+
+Measured on the 100k Silver (98,421 valid trips): the fact's first build inserted **98,421 rows**, the
+second merged **7 rows** (the tail of the last batch) and the table stayed at **98,421 rows / 98,421
+distinct `trip_id`**. `agg_zone_hourly` has **3,994 rows** over 235 zones and 40 hours (busiest hour:
+**479 trips** in zone 79, Manhattan); `agg_payment_behavior` has **5 rows** (credit card: 68.41% of the
+trips, 93.0% of them tipped; cash: 18.43% and no tip); both aggregates add up to exactly **98,421
+trips** and **US$ 3,057,192.10** of revenue. `dbt build` reports **27 nodes green** (1 seed, 4 models,
+22 data tests: 2 on the Silver source, 3 singular, the rest generic).
+`DBT_SELECT="fct_trips_stream+" make dbt-build` narrows the run to the fact.
+
+CI (`.github/workflows/ci.yml`) runs ruff, pytest and `dbt parse` on Python 3.12 with no database
+service: the models read `silver.*`, so a `dbt build` against an empty Postgres would fail on a missing
+relation. The build stays as local evidence.
 
 ## Design decisions
 
