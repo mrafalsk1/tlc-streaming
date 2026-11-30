@@ -7,9 +7,9 @@ events into Redpanda (Kafka API), Spark Structured Streaming validates and lands
 (Parquet) and a Silver layer (Postgres), and dbt models the Gold layer on top of Silver.
 
 **Status:** the producer, the Bronze layer, the Silver layer (validation, late filter, idempotent
-upsert, zone window) and the Gold layer (dbt: `dim_zones`, incremental `fct_trips_stream` and the
-`agg_zone_hourly` / `agg_payment_behavior` aggregates) are running and pass the restart test with
-zero duplicate `trip_id`; the metrics are next. Numbers and diagrams land as they are measured —
+upsert, zone window), the Gold layer (dbt: `dim_zones`, incremental `fct_trips_stream` and the
+`agg_zone_hourly` / `agg_payment_behavior` aggregates) and the metrics are running and pass the
+restart test with zero duplicate `trip_id`. Numbers and diagrams land as they are measured —
 nothing in this README is estimated.
 
 ```
@@ -43,6 +43,7 @@ make stream  # Spark consumes trips.raw into Bronze and Silver (Ctrl+C stops; ST
 make bronze  # counts the Bronze with pyarrow, no JVM (BRONZE_ARGS=--check for nulls/repeated offsets)
 make counters     # incremental Silver counters (invalid / late / duplicates / rejected)
 make reconcile    # closes Bronze x Silver x counters (stop the job first)
+make metrics      # throughput, latency, lag per partition and discard (JSON + markdown; stream running)
 make silver-stats # Silver row counts (rows, distinct trip_ids, invalid)
 make windows      # zone window totals + the reconciliation against the valid Silver rows
 make windows-backfill # rebuild zone_demand_5min from trip_events (repair; stop the job first)
@@ -186,14 +187,53 @@ with (`duplicates_dropped = 0`).
 End state: `count(*) = count(distinct trip_id) = 100,000` in Silver, `consumed = 100,000` in the
 counters, 98,421 valid trips and the zone windows reconciled against them. The dedup here is the
 `PRIMARY KEY (trip_id)` upsert, not the counter: the duplication stays in Bronze, the append-only
-audit layer. The restart does not wait for the dead consumer to be evicted: the offsets come from
-the checkpoint, not from the group (`kafka.session.timeout.ms` is 10 s in the job, Kafka's default is
-45 s). The timestamps of the run are in the report.
+audit layer. The restart does not wait for a dead consumer to be evicted: the offsets come from
+the checkpoint, not from the group — the job never joins it, so there is no membership to expire.
+The timestamps of the run are in the report.
 
 The run asserts the crash instead of assuming it: the checkpoint must stop at batch 0, the Bronze
 must grow past it before the kill and the final Bronze must repeat offsets (`offset_duplicates >= 1`)
 — a kill that landed between batches fails the checks. It also refuses to start with a stream job
 running, since both would share the checkpoint and the `group.id`.
+
+## Metrics
+
+`make metrics` (with the stream running) prints a table and writes `data/state/metrics.json`:
+throughput, latency, consumer lag per partition and the discard share. Each number comes from the
+layer that owns it:
+
+- **throughput** — `silver.batch_runs` is the ledger of the micro-batches, so `committed_at` gives
+  the wall clock of each one. The script measures the last uninterrupted session (commits at most
+  60 s apart), never the whole table: averaging a 37-second drain with the hours of downtime
+  between lab runs would say nothing about the stream.
+- **latency** — p50/p95 of `silver.trip_events.lag_seconds`, which is `ingested_at - emit_time`:
+  the time an event spent between the producer and Postgres. `event_time` cannot measure this,
+  since the replay carries 2024 data.
+- **lag** — `high-watermark - next offset written to Bronze`, per partition, from
+  `rpk topic describe`. Not from `rpk group describe`: the job resumes from the checkpoint and
+  assigns the partitions directly, so it never joins the consumer group — during a healthy run the
+  group reports `STATE Dead` with zero members. The Bronze position is the last offset the job
+  wrote, so the lag includes at most one micro-batch.
+
+Discard is `(invalid + late + duplicates + rejected) / consumed`, printed with the split, because
+the layers differ: `invalid` is stored with `is_valid_trip = false`, while the other three never
+became rows — and a replay of already-seen event time inflates `late` without any data problem.
+
+Measured on one 200k replay from an empty lab (`RATE=0`, six partitions, `local[2]`, 10 s trigger):
+
+| Metric | Value |
+|---|---|
+| Events consumed | 200,000 |
+| Throughput | 5,445 ev/s (200,000 in 36.7 s, 5 micro-batches) |
+| Latency p50 / p95 | 24.0 s / 34.0 s |
+| Lag after the drain | 0 on every partition |
+| Discard | 1.49% (2,986 invalid; no late, duplicate or rejected) |
+
+The latency is the queueing of that replay, not a steady-state floor: the producer wrote all
+200,000 events with no rate limit and Spark read the backlog in 40k-event micro-batches, so an
+event waited behind everything produced with it. `make reconcile` closes the same run — 200,000
+Bronze offset pairs = 197,014 stored + 2,986 invalid + 0 + 0 — and `dbt build` goes green on the
+197,014 valid trips (27 nodes).
 
 ## Gold (dbt)
 
@@ -257,7 +297,7 @@ of the SQL; the singular tests only run against the lab database. The build stay
 | dbt incremental `merge` on `trip_id` + unique index | a Gold rebuild is idempotent by construction, on the same key Silver deduplicates on | Postgres `merge` rewrites the boundary rows on every build; no partition pruning |
 | `try_to_timestamp`/`try_cast` on the Silver side | Spark 4 has ANSI on: one malformed timestamp or out-of-range amount would abort every retry of the batch | the bad value becomes NULL (and the row is flagged or rejected) instead of failing |
 | Bronze keeps `event_time`/`dropoff_at` as text | the TLC timestamp is naive New York time; casting at ingest would pick a timezone silently | Silver must cast before windowing |
-| Fixed consumer group id (`spark-tlc-stream`) | consumer lag per partition is read with `rpk group describe` | a killed query can collide with its dying consumer, so session timeout is dropped to 10 s |
+| Fixed consumer group id (`spark-tlc-stream`) | labels the consumer; the job assigns the partitions resolved from the checkpoint, so the group has no members during a healthy run | consumer lag cannot be read from `rpk group describe`; `make metrics` measures it from the topic high-watermarks against the Bronze position |
 
 This is a **single-node lab, at-least-once**, not production. It is described that way everywhere,
 including here.

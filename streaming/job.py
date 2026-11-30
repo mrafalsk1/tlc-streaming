@@ -12,8 +12,11 @@ layers, the same offsets — what Bronze stored is exactly what the Silver judge
 
 Three decisions that are not obvious:
 
-* **Fixed `kafka.group.id`** (`spark-tlc-stream`): without it Spark generates a random id per run and
-  `rpk group describe` cannot find the group — there is no way to talk about consumer lag.
+* **Fixed `kafka.group.id`** (`spark-tlc-stream`): a label, not a subscription. Spark resolves the
+  offsets from the checkpoint and assigns the partitions itself, so during a healthy run the group
+  has no members and no committed offsets (measured: `STATE Dead`, `MEMBERS 0`) — `rpk group
+  describe` cannot report lag. Lag is measured against the topic's high-watermarks instead
+  (`scripts/metrics.py`).
 * **Offsets come from the checkpoint**, not from the group: `startingOffsets=earliest` only applies on
   the first run (new checkpoint). Stopping and starting again continues from where it stopped, without
   reprocessing from the beginning.
@@ -149,9 +152,9 @@ def build_stream(spark: SparkSession, args: argparse.Namespace) -> DataFrame:
         .option("kafka.bootstrap.servers", args.bootstrap_servers)
         .option("subscribe", args.topic)
         .option("kafka.group.id", args.group_id)
-        # Fixed group + `kill -9` in the restart test: without this the coordinator waits the 45 s
-        # Kafka default to declare the consumer dead and the restart looks stuck. The default
-        # heartbeat (3 s) stays below the 3× minimum required by the broker.
+        # A label, not a subscription: Spark assigns the partitions resolved from the checkpoint, so
+        # the group stays `Dead` with zero members and neither option changes the resume point. Lag
+        # is measured from the topic high-watermarks against the Bronze position (`scripts/metrics.py`).
         .option("kafka.session.timeout.ms", "10000")
         # Only effective on the first run (new checkpoint); afterwards the checkpoint decides.
         .option("startingOffsets", "earliest")

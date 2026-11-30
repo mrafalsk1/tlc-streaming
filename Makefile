@@ -126,10 +126,13 @@ counters: ## Show the incremental Silver counters
 reconcile: ## Close Bronze x Silver x counters (needs the stream drained)
 	@uv run python scripts/reconcile.py
 
+metrics: ## Throughput, latency, lag and discard (JSON + markdown; needs the stream running)
+	@uv run python scripts/metrics.py
+
 ps: ## Container status
 	@$(COMPOSE) ps
 
 logs: ## Redpanda logs
 	@$(COMPOSE) logs -f redpanda
 
-.PHONY: help up down clean topic produce test lint venv deps check-java smoke jars stream bronze bronze-reset silver silver-reset silver-stats windows windows-backfill dbt-seed dbt-build dbt-run dbt-test counters reconcile ps logs restart-test
+.PHONY: help up down clean topic produce test lint venv deps check-java smoke jars stream bronze bronze-reset silver silver-reset silver-stats windows windows-backfill dbt-seed dbt-build dbt-run dbt-test counters reconcile metrics ps logs restart-test

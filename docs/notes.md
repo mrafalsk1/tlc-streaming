@@ -264,9 +264,11 @@ Feito: `streaming/schema.py` (schema explícito amarrado a `producer.schema.EVEN
 ### Risco latente
 
 - `kafka.group.id` fixo faz o Spark avisar que é "unsafe": duas queries simultâneas com o mesmo
-  grupo brigam por partições. No lab há uma query só; o restart test vai matar e subir de novo — por isso
-  `kafka.session.timeout.ms=10000` (default 45 s) para o coordenador liberar o consumidor morto
-  rápido. Se o restart ainda demorar, olhar isso antes de culpar o checkpoint.
+  grupo brigam por partições. No lab há uma query só. Medido: o job retoma do checkpoint e faz
+  `assign` nas partições, então o grupo nunca ganha membro (`STATE Dead`, `MEMBERS 0`, sem offset
+  commitado) e o `kafka.session.timeout.ms=10000` não chega a ser exercitado. Consequência para as
+  métricas: lag **não** sai do `rpk group describe`; `scripts/metrics.py` compara o high-watermark do
+  tópico com o próximo offset gravado no Bronze.
 
 ## Silver
 
@@ -593,3 +595,65 @@ arquivo.
   `sum()` os ignora; a receita encolheria em silêncio e o singular de reconciliação, que compara
   somas, não notaria. Hoje são 0 NULLs nos 98.421. Se aparecerem, a decisão é invalidar no Silver ou
   tratar de propósito — não deixar a receita sumir sem registro.
+
+## Métricas
+
+`scripts/metrics.py` (target `make metrics`) mede quatro coisas e escreve `data/state/metrics.json`
+e duas tabelas markdown no stdout: ev/s consumidos, latência p50/p95, lag por partição e o percentual
+de descarte. Cada número vem da camada que o possui:
+
+- **Throughput do ledger, não do processo.** `silver.batch_runs` guarda cada micro-lote com
+  `committed_at`; o script mede só a **última sessão ininterrupta** (commits separados por no máximo
+  60 s por padrão, `--gap-seconds`). Somar a tabela inteira dividiria um dreno de 37 s pelas horas de
+  lab entre as rodadas.
+- **Latência = `ingested_at - emit_time`** (coluna `lag_seconds`), p50/p95 com `percentile_cont`.
+  `event_time` daria ~2 anos, porque o replay carrega dado de 2024.
+- **Lag = high-watermark do tópico − próximo offset gravado no Bronze**, por partição, lido de
+  `rpk topic describe -p`. Não sai de `rpk group describe`: medido, o job retoma do checkpoint e faz
+  `assign`, o grupo fica `STATE Dead` com zero membros e zero offsets commitados mesmo consumindo. O
+  Bronze é a posição real do job; o número pode estar no máximo um micro-lote atrasado em relação ao
+  consumo.
+- **Descarte = (`invalid` + `late` + `duplicates` + `rejected`) / `consumed`**, com a abertura, porque
+  as parcelas não são a mesma coisa: `invalid` é gravado com `is_valid_trip = false`; os outros três
+  nunca viram linha. Replay de `event_time` já visto infla `late` sem nenhum problema de dado, então
+  o total sozinho engana.
+
+### Números medidos (replay de 200k, lab zerado)
+
+Lab recriado (`make clean` + `make bronze-reset` + `make up/topic/silver`), stream de pé, producer
+`RATE=0 LIMIT=200000`; 6 partições, `local[2]`, trigger de 10 s.
+
+| Métrica | Valor |
+|---|---|
+| Eventos consumidos | 200.000 |
+| Throughput | 5.445 ev/s (200.000 em 36,7 s, 5 micro-lotes) |
+| Latência p50 / p95 | 24,0 s / 34,0 s |
+| Lag depois do dreno | 0 em todas as 6 partições |
+| Descarte | 1,49% (2.986 inválidos; 0 atrasados, 0 duplicados, 0 rejeitados) |
+
+Duas execuções seguidas dão exatamente os mesmos números (o estado não muda entre elas). O dreno
+fecha com `make reconcile`: **200.000 pares de offset no Bronze = 197.014 gravados + 2.986 inválidos
++ 0 atrasados + 0 duplicados**, `silver.trip_events` com 200.000 linhas / 200.000 `trip_id`
+distintos, 38.237 janelas somando 197.014 viagens. `dbt build`: **27 nós verdes** sobre 197.014
+viagens válidas — `fct_trips_stream` 197.014 linhas / **US$ 6.016.472,96**; `agg_zone_hourly`
+**7.100 linhas** em 242 zonas. `pytest`: **72 passed** (8 novos em `tests/test_metrics.py`), `ruff`
+limpo.
+
+A latência de 24 s é a fila desse replay, não um piso: o producer escreveu os 200.000 sem limite de
+taxa e o Spark leu o backlog em micro-lotes de ~40k, então cada evento esperou atrás dos que foram
+produzidos junto com ele. É o pior caso do lab (replay sem pausa); o número publicado é esse, com a
+ressalva de que um replay limitado por taxa mede outra coisa.
+
+### O que doeu
+
+- Medir num lab reaproveitado não serve: o producer sempre recomeça do primeiro Parquet, então um
+  segundo replay de 200k sobre um Silver que já tinha 100k deixou **99.215 eventos atrás do
+  watermark** na primeira tentativa (`late_dropped = 99.215`, descarte de 34%). O filtro de atrasados
+  estava certo; a medição é que estava contaminada. Zerar o lab antes do replay resolve — um replay
+  completo a partir de um estado limpo não tem esse problema por construção.
+- `rpk group describe` respondeu a pergunta errada: o grupo existia, mas `MEMBERS 0` e `TOTAL-LAG 0`
+  com o job consumindo 100k de backlog. Sem isso na mão, o lag teria saído zerado por acidente.
+- O parser do `rpk topic describe -p` é de texto: a partição é a primeira coluna e o high-watermark a
+  última. O teste fixa esse header e essas posições, porque a saída não tem contrato versionado — se
+  o `rpk` mudar as colunas, o teste quebra antes da métrica errar em silêncio.
+
