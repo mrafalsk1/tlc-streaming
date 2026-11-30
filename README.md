@@ -4,10 +4,10 @@ Streaming pipeline over the NYC TLC trip records: a Python producer replays the 
 events into Redpanda (Kafka API), Spark Structured Streaming validates and lands them in a Bronze
 (Parquet) and a Silver layer (Postgres), and dbt models the Gold layer on top of Silver.
 
-**Status:** the producer, the Bronze layer and the Silver layer (validation, late filter, idempotent
-upsert, zone window) are running and pass the restart test with zero duplicate `trip_id`; dbt (Gold)
-and the metrics are next. Numbers and diagrams land as
-they are measured — nothing in this README is estimated.
+**Status:** the producer, the Bronze layer, the Silver layer (validation, late filter, idempotent
+upsert, zone window) and the Gold layer (dbt: `dim_zones`, incremental `fct_trips_stream`) are
+running and pass the restart test with zero duplicate `trip_id`; the metrics are next. Numbers and
+diagrams land as they are measured — nothing in this README is estimated.
 
 ```
 Parquet TLC
@@ -22,7 +22,7 @@ Spark Structured Streaming (10s trigger)                       ← implemented (
         └─ silver.zone_demand_5min: zone x 5-minute window                    ← implemented
    │
    ▼
-dbt (Gold) → fct_trips_stream, agg_zone_hourly, agg_payment_behavior
+dbt (Gold) → dim_zones, fct_trips_stream (incremental by trip_id)  ← implemented
 ```
 
 ## Running it
@@ -42,6 +42,8 @@ make reconcile    # closes Bronze x Silver x counters (stop the job first)
 make silver-stats # Silver row counts (rows, distinct trip_ids, invalid)
 make windows      # zone window totals + the reconciliation against the valid Silver rows
 make windows-backfill # rebuild zone_demand_5min from trip_events (repair; stop the job first)
+make dbt-build    # Gold: seed + models + data tests (dbt on Postgres 5434)
+make dbt-test     # dbt data tests only
 make restart-test # kill -9 mid-stream, restart from the checkpoint and compare (destructive)
 make test    # pytest of the producer and the streaming job
 make lint    # ruff on producer, streaming, scripts and tests
@@ -189,6 +191,26 @@ must grow past it before the kill and the final Bronze must repeat offsets (`off
 — a kill that landed between batches fails the checks. It also refuses to start with a stream job
 running, since both would share the checkpoint and the `group.id`.
 
+## Gold (dbt)
+
+`make dbt-build` builds the Gold layer on Postgres 5434: the `taxi_zone_lookup` seed (265 zones, the
+same lookup the producer and the window use), the `dim_zones` dimension and the `fct_trips_stream`
+fact. The connection comes from environment variables (`DBT_HOST`, `DBT_PORT`, `DBT_USER`,
+`DBT_PASSWORD`, `DBT_DBNAME`, `DBT_SCHEMA`) with the docker-compose defaults; the profile carries no
+secret.
+
+The fact is `incremental` by `trip_id` with `merge`: a replayed batch updates a trip instead of
+inserting a second row, the same idempotency Silver gets from its primary key. The model also
+creates a unique index on `trip_id`, so a wrong incremental filter cannot leave duplicates behind.
+The filter itself reads `ingested_at >= max(ingested_at)` of the target; the merge makes the
+boundary rows harmless.
+
+Measured on the 100k Silver (98,421 valid trips): the first build inserted **98,421 rows**, the
+second merged **7 rows** (the tail of the last batch) and the table stayed at **98,421 rows /
+98,421 distinct `trip_id`**. `dbt build` reports **13 nodes green** (1 seed, 2 models, 10 data
+tests, 2 of them on the Silver source). `DBT_SELECT="fct_trips_stream+" make dbt-build` narrows the
+run to the fact.
+
 ## Design decisions
 
 | Decision | Why | Trade-off accepted |
@@ -202,6 +224,7 @@ running, since both would share the checkpoint and the `group.id`.
 | Watermark = lowest per-partition `max(event_time)` | in a zone-keyed replay the partitions advance at different event-time rates, so the global max would drop in-order rows | the watermark moves at the slowest partition's pace |
 | Counters in a DB ledger (`silver.batch_runs`) | a batch replayed by the checkpoint does not count twice; the JSON is derived from the table | one more table to keep in the DDL |
 | Zone window recomputed from `trip_events` | a batch-local aggregate is neither retry-safe nor late-tolerant: replace erases the earlier batches, add counts twice on a replay | two scans per touched window (write and check), per batch; a transaction-level advisory lock serializes the window work |
+| dbt incremental `merge` on `trip_id` + unique index | a Gold rebuild is idempotent by construction, on the same key Silver deduplicates on | Postgres `merge` rewrites the boundary rows on every build; no partition pruning |
 | `try_to_timestamp`/`try_cast` on the Silver side | Spark 4 has ANSI on: one malformed timestamp or out-of-range amount would abort every retry of the batch | the bad value becomes NULL (and the row is flagged or rejected) instead of failing |
 | Bronze keeps `event_time`/`dropoff_at` as text | the TLC timestamp is naive New York time; casting at ingest would pick a timezone silently | Silver must cast before windowing |
 | Fixed consumer group id (`spark-tlc-stream`) | consumer lag per partition is read with `rpk group describe` | a killed query can collide with its dying consumer, so session timeout is dropped to 10 s |

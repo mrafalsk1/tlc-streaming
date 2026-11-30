@@ -1,0 +1,15 @@
+# Connection settings come from the environment, so the same file works locally and in CI.
+# Defaults match docker-compose.yml: Postgres on 5434, database streaming, user stream.
+tlc_streaming:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('DBT_HOST', 'localhost') }}"
+      port: "{{ env_var('DBT_PORT', '5434') | int }}"
+      user: "{{ env_var('DBT_USER', 'stream') }}"
+      password: "{{ env_var('DBT_PASSWORD', 'stream') }}"
+      dbname: "{{ env_var('DBT_DBNAME', 'streaming') }}"
+      schema: "{{ env_var('DBT_SCHEMA', 'analytics') }}"
+      threads: 4
+      connect_timeout: 10

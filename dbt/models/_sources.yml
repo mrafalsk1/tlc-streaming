@@ -1,0 +1,17 @@
+version: 2
+
+sources:
+  - name: silver
+    description: Silver layer written by the Spark job into Postgres 5434.
+    schema: silver
+    tables:
+      - name: trip_events
+        description: One row per trip_id, valid and invalid events (the invalid ones stay for audit).
+        columns:
+          - name: trip_id
+            description: Primary key; the streaming job deduplicates by it.
+            data_tests:
+              - unique
+              - not_null
+      - name: zone_demand_5min
+        description: Zone x 5-minute tumbling window recomputed from the valid trips in each batch.

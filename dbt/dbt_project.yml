@@ -1,0 +1,25 @@
+name: tlc_streaming
+version: "1.0.0"
+config-version: 2
+
+profile: tlc_streaming
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# Marts land in their own schema (<target schema>_gold) so the Gold tables never mix with
+# whatever else lives in the database.
+models:
+  tlc_streaming:
+    marts:
+      +schema: gold
+
+seeds:
+  tlc_streaming:
+    taxi_zone_lookup:
+      +schema: gold

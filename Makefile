@@ -17,6 +17,11 @@ JARS_DIR ?= jars
 STREAM_ARGS ?=
 BRONZE_ARGS ?=
 
+# dbt (Gold). The profile lives next to the project and reads the connection from the environment.
+DBT_DIR ?= dbt
+DBT_ARGS := --project-dir $(DBT_DIR) --profiles-dir $(DBT_DIR)
+DBT_SELECT ?=
+
 # Spark 4 does not support JDK 27 (the repo default): pin 21.
 # `:=` on purpose: a JAVA_HOME exported in the shell (archlinux-java, SDKMAN) cannot win silently.
 JAVA_HOME := /usr/lib/jvm/java-21-openjdk
@@ -100,6 +105,18 @@ windows-backfill: ## Rebuild zone_demand_5min from trip_events (repair; stop the
 	@$(COMPOSE) exec -T postgres psql -v ON_ERROR_STOP=1 -U stream -d streaming < scripts/backfill_windows.sql
 	@$(MAKE) --no-print-directory windows
 
+dbt-seed: ## Load the TLC zone lookup seed into Postgres (dbt-build does it too)
+	@uv run dbt seed $(DBT_ARGS)
+
+dbt-build: ## Build the dbt models and their tests (DBT_SELECT="fct_trips_stream+" narrows it)
+	@uv run dbt build $(DBT_ARGS) $(if $(DBT_SELECT),--select $(DBT_SELECT))
+
+dbt-run: ## Build the dbt models without the tests
+	@uv run dbt run $(DBT_ARGS) $(if $(DBT_SELECT),--select $(DBT_SELECT))
+
+dbt-test: ## Run the dbt data tests only
+	@uv run dbt test $(DBT_ARGS) $(if $(DBT_SELECT),--select $(DBT_SELECT))
+
 restart-test: ## kill -9 mid-stream, restart from the checkpoint and compare (lab; destructive)
 	@bash scripts/restart_test.sh
 
@@ -115,4 +132,4 @@ ps: ## Container status
 logs: ## Redpanda logs
 	@$(COMPOSE) logs -f redpanda
 
-.PHONY: help up down clean topic produce test lint venv deps check-java smoke jars stream bronze bronze-reset silver silver-reset silver-stats windows windows-backfill counters reconcile ps logs restart-test
+.PHONY: help up down clean topic produce test lint venv deps check-java smoke jars stream bronze bronze-reset silver silver-reset silver-stats windows windows-backfill dbt-seed dbt-build dbt-run dbt-test counters reconcile ps logs restart-test

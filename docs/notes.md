@@ -536,3 +536,20 @@ lido até o fim é outra pergunta (comparar os end offsets).
 - `--late-seconds` tem teto de um mês (`MAX_LATE_BACK_S`) e `0` desliga: um valor absurdo estouraria
   o `datetime` **depois** do replay inteiro, e `0` devolveria o próprio evento base (mesmo `trip_id`,
   ou seja, duplicata). A função recusa `seconds <= 0`.
+
+## Gold (dbt)
+
+`make dbt-build` roda o projeto em `dbt/` contra o Postgres 5434 (schema alvo `analytics`, marts em
+`analytics_gold`). O `profiles.yml` lê a conexão de env var (`DBT_HOST`, `DBT_PORT`, `DBT_USER`,
+`DBT_PASSWORD`, `DBT_DBNAME`, `DBT_SCHEMA`), com os defaults do docker-compose — nenhum segredo no
+arquivo.
+
+- `taxi_zone_lookup` é seed (265 zonas, a mesma lookup do producer e da janela), `dim_zones` é uma
+  view sobre o seed e `fct_trips_stream` é incremental por `trip_id` com `merge` (Postgres 16).
+- O filtro incremental é `ingested_at >= max(ingested_at)` do alvo; o merge faz as linhas de
+  fronteira serem inofensivas. O modelo ainda cria um índice único em `trip_id`: nem um filtro
+  errado deixa duplicata na tabela.
+- Medido no Silver de 100k (98.421 válidos): a 1ª build insere **98.421** linhas; a 2ª faz `MERGE 7`
+  (o rabo do último lote) e a tabela continua **98.421 linhas / 98.421 `trip_id` distintos**.
+  `dbt build`: **13 nós verdes** (1 seed, 2 models, 10 testes — 2 deles na source Silver).
+- `DBT_SELECT="fct_trips_stream+" make dbt-build` reduz ao fato (não rebuila o seed).

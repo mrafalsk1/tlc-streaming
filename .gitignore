@@ -17,3 +17,6 @@ dbt/dbt_packages/
 # Local
 .env
 .probe
+
+# dbt local state
+dbt/.user.yml

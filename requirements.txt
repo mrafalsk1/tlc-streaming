@@ -8,3 +8,6 @@ pyarrow==26.0.1
 # Test tools (uv run pytest / uv run ruff) — pinned here so they are not installed ad hoc.
 pytest==9.2.0
 ruff==0.17.6
+# Gold layer (dbt Core 1.12 with the Postgres adapter 1.11).
+dbt-core==1.12.7
+dbt-postgres==1.11.0

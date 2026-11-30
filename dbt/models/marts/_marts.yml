@@ -1,0 +1,30 @@
+version: 2
+
+models:
+  - name: dim_zones
+    description: TLC zone lookup (265 rows), one row per zone_id.
+    columns:
+      - name: zone_id
+        data_tests:
+          - unique
+          - not_null
+      - name: borough
+        data_tests:
+          - not_null
+      - name: service_zone
+        data_tests:
+          - not_null
+
+  - name: fct_trips_stream
+    description: One row per valid trip from the streaming Silver layer.
+    columns:
+      - name: trip_id
+        data_tests:
+          - unique
+          - not_null
+      - name: pickup_at
+        data_tests:
+          - not_null
+      - name: pickup_zone_id
+        data_tests:
+          - not_null
