@@ -600,44 +600,58 @@ arquivo.
 
 `scripts/metrics.py` (target `make metrics`) mede quatro coisas e escreve `data/state/metrics.json`
 e duas tabelas markdown no stdout: ev/s consumidos, latência p50/p95, lag por partição e o percentual
-de descarte. Cada número vem da camada que o possui:
+de descarte. Roda **com o stream drenado**: com o job consumindo, ledger, percentis e tópico são
+lidos em três instantes diferentes. Cada número vem da camada que o possui:
 
-- **Throughput do ledger, não do processo.** `silver.batch_runs` guarda cada micro-lote com
-  `committed_at`; o script mede só a **última sessão ininterrupta** (commits separados por no máximo
-  60 s por padrão, `--gap-seconds`). Somar a tabela inteira dividiria um dreno de 37 s pelas horas de
-  lab entre as rodadas.
+- **Throughput do ledger, não do processo.** `silver.batch_runs` guarda cada micro-lote, e
+  `committed_at` é o `now()` do Postgres = **início da transação** da fase de banco do lote, não o
+  commit nem o fim. A janela é, portanto, **start-to-start**: o ciclo do primeiro lote (leitura,
+  validação, contagem) fica fora, e o número é limite superior para sessão curta. O script mede só a
+  **última sessão ininterrupta** (commits separados por no máximo 60 s, `--gap-seconds`) — somar a
+  tabela inteira dividiria um dreno de 40 s pelas horas de lab entre as rodadas. A fronteira é por
+  tempo, não por identidade de processo: restart em menos de 60 s funde duas execuções.
+  A sessão escolhida é a que carregou **mais eventos**, não a última a qualquer preço: um straggler
+  depois do dreno (um evento, ou dois em triggers consecutivos) tem intervalo e viraria a manchete.
 - **Latência = `ingested_at - emit_time`** (coluna `lag_seconds`), p50/p95 com `percentile_cont`.
+  O `ingested_at` é carimbado no Bronze, então a conta é producer → **Bronze**, não até o Postgres.
+  Os percentis cobrem **todas** as linhas da tabela, não só a sessão medida (com o lab limpo, é a
+  mesma população), e `lag_seconds` tem resolução de 1 s: p50/p95 caem nas fronteiras dos lotes.
   `event_time` daria ~2 anos, porque o replay carrega dado de 2024.
 - **Lag = high-watermark do tópico − próximo offset gravado no Bronze**, por partição, lido de
-  `rpk topic describe -p`. Não sai de `rpk group describe`: medido, o job retoma do checkpoint e faz
-  `assign`, o grupo fica `STATE Dead` com zero membros e zero offsets commitados mesmo consumindo. O
-  Bronze é a posição real do job; o número pode estar no máximo um micro-lote atrasado em relação ao
-  consumo.
+  `rpk topic describe -p --format json`. Não sai de `rpk group describe`: medido, o job retoma do
+  checkpoint e faz `assign`, o grupo fica `STATE Dead` com zero membros e zero offsets commitados
+  mesmo consumindo. O Bronze é a posição real do job; o número pode estar no máximo um micro-lote
+  atrasado em relação ao consumo. Os dois lados que não batem são denunciados, não clampados:
+  partição com Bronze **à frente** do tópico (offsets resetados: `make clean` não apaga o Bronze) e
+  partição do Bronze que o tópico não tem (tópico recriado menor).
 - **Descarte = (`invalid` + `late` + `duplicates` + `rejected`) / `consumed`**, com a abertura, porque
   as parcelas não são a mesma coisa: `invalid` é gravado com `is_valid_trip = false`; os outros três
-  nunca viram linha. Replay de `event_time` já visto infla `late` sem nenhum problema de dado, então
-  o total sozinho engana.
+  nunca viram linha. É **cumulativo** do lab, ao contrário do throughput: replay de `event_time` já
+  visto infla `late` e replay de eventos já gravados infla `duplicates` (99% de descarte sem nenhum
+  dado errado), então o total sozinho engana.
 
 ### Números medidos (replay de 200k, lab zerado)
 
 Lab recriado (`make clean` + `make bronze-reset` + `make up/topic/silver`), stream de pé, producer
-`RATE=0 LIMIT=200000`; 6 partições, `local[2]`, trigger de 10 s.
+`RATE=0 LIMIT=200000`; 6 partições, `local[2]`, trigger de 10 s. Medição com o stream **drenado**.
 
 | Métrica | Valor |
 |---|---|
 | Eventos consumidos | 200.000 |
-| Throughput | 5.445 ev/s (200.000 em 36,7 s, 5 micro-lotes) |
+| Throughput (start-to-start) | 5.445 ev/s (200.000 em 36,7 s, 5 micro-lotes) |
 | Latência p50 / p95 | 24,0 s / 34,0 s |
 | Lag depois do dreno | 0 em todas as 6 partições |
 | Descarte | 1,49% (2.986 inválidos; 0 atrasados, 0 duplicados, 0 rejeitados) |
 
-Duas execuções seguidas dão exatamente os mesmos números (o estado não muda entre elas). O dreno
-fecha com `make reconcile`: **200.000 pares de offset no Bronze = 197.014 gravados + 2.986 inválidos
-+ 0 atrasados + 0 duplicados**, `silver.trip_events` com 200.000 linhas / 200.000 `trip_id`
-distintos, 38.237 janelas somando 197.014 viagens. `dbt build`: **27 nós verdes** sobre 197.014
-viagens válidas — `fct_trips_stream` 197.014 linhas / **US$ 6.016.472,96**; `agg_zone_hourly`
-**7.100 linhas** em 242 zonas. `pytest`: **72 passed** (8 novos em `tests/test_metrics.py`), `ruff`
-limpo.
+A janela do throughput abre na fase de banco do primeiro lote, não na primeira leitura: o ritmo
+ponta a ponta desse run é **menor** que 5.445 ev/s, e o número publicado é o limite superior
+medido, não uma estimativa. Duas execuções seguidas dão exatamente os mesmos números (o estado não
+muda entre elas). O dreno fecha com `make reconcile`: **200.000 pares de offset no Bronze = 197.014
+gravados + 2.986 inválidos + 0 atrasados + 0 duplicados**, `silver.trip_events` com 200.000 linhas /
+200.000 `trip_id` distintos, 38.237 janelas somando 197.014 viagens. `dbt build`: **27 nós verdes**
+sobre 197.014 viagens válidas — `fct_trips_stream` 197.014 linhas / **US$ 6.016.472,96**;
+`agg_zone_hourly` **7.100 linhas** em 242 zonas. `pytest`: **81 passed** (17 novos em
+`tests/test_metrics.py`), `ruff` limpo.
 
 A latência de 24 s é a fila desse replay, não um piso: o producer escreveu os 200.000 sem limite de
 taxa e o Spark leu o backlog em micro-lotes de ~40k, então cada evento esperou atrás dos que foram
@@ -653,7 +667,11 @@ ressalva de que um replay limitado por taxa mede outra coisa.
   completo a partir de um estado limpo não tem esse problema por construção.
 - `rpk group describe` respondeu a pergunta errada: o grupo existia, mas `MEMBERS 0` e `TOTAL-LAG 0`
   com o job consumindo 100k de backlog. Sem isso na mão, o lag teria saído zerado por acidente.
-- O parser do `rpk topic describe -p` é de texto: a partição é a primeira coluna e o high-watermark a
-  última. O teste fixa esse header e essas posições, porque a saída não tem contrato versionado — se
-  o `rpk` mudar as colunas, o teste quebra antes da métrica errar em silêncio.
+- O parser do `rpk` era o ponto frágil: a tabela `-p` não tem contrato de coluna e ler a última
+  posição daria o número errado em silêncio se o `rpk` acrescentasse uma coluna. Agora o script usa
+  `--format json`, lê `partitions[].partition/high_watermark` e confere a contagem com o
+  `summary.partitions` da mesma resposta: linha faltando é erro, não lag 0. Testes cobrem JSON
+  inválido, contagem divergente e tópico sem partição.
+- `psycopg.connect` cru entregava traceback quando o DSN não respondia; agora sai com uma linha
+  ("cannot reach Postgres at ..."), como o `rpk` e o Parquet já faziam.
 

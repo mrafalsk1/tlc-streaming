@@ -126,7 +126,7 @@ counters: ## Show the incremental Silver counters
 reconcile: ## Close Bronze x Silver x counters (needs the stream drained)
 	@uv run python scripts/reconcile.py
 
-metrics: ## Throughput, latency, lag and discard (JSON + markdown; needs the stream running)
+metrics: ## Throughput, latency, lag and discard (JSON + markdown; needs the stream drained)
 	@uv run python scripts/metrics.py
 
 ps: ## Container status

@@ -8,9 +8,9 @@ events into Redpanda (Kafka API), Spark Structured Streaming validates and lands
 
 **Status:** the producer, the Bronze layer, the Silver layer (validation, late filter, idempotent
 upsert, zone window), the Gold layer (dbt: `dim_zones`, incremental `fct_trips_stream` and the
-`agg_zone_hourly` / `agg_payment_behavior` aggregates) and the metrics are running and pass the
-restart test with zero duplicate `trip_id`. Numbers and diagrams land as they are measured —
-nothing in this README is estimated.
+`agg_zone_hourly` / `agg_payment_behavior` aggregates) and the metrics are running, and the pipeline
+passes the restart test with zero duplicate `trip_id`. Numbers and diagrams land as they are
+measured — nothing in this README is estimated.
 
 ```
 Parquet TLC
@@ -43,7 +43,7 @@ make stream  # Spark consumes trips.raw into Bronze and Silver (Ctrl+C stops; ST
 make bronze  # counts the Bronze with pyarrow, no JVM (BRONZE_ARGS=--check for nulls/repeated offsets)
 make counters     # incremental Silver counters (invalid / late / duplicates / rejected)
 make reconcile    # closes Bronze x Silver x counters (stop the job first)
-make metrics      # throughput, latency, lag per partition and discard (JSON + markdown; stream running)
+make metrics      # throughput, latency, lag per partition and discard (JSON + markdown; after the drain)
 make silver-stats # Silver row counts (rows, distinct trip_ids, invalid)
 make windows      # zone window totals + the reconciliation against the valid Silver rows
 make windows-backfill # rebuild zone_demand_5min from trip_events (repair; stop the job first)
@@ -198,38 +198,50 @@ running, since both would share the checkpoint and the `group.id`.
 
 ## Metrics
 
-`make metrics` (with the stream running) prints a table and writes `data/state/metrics.json`:
+`make metrics` (run it after the drain) prints a table and writes `data/state/metrics.json`:
 throughput, latency, consumer lag per partition and the discard share. Each number comes from the
 layer that owns it:
 
-- **throughput** — `silver.batch_runs` is the ledger of the micro-batches, so `committed_at` gives
-  the wall clock of each one. The script measures the last uninterrupted session (commits at most
-  60 s apart), never the whole table: averaging a 37-second drain with the hours of downtime
-  between lab runs would say nothing about the stream.
+- **throughput** — `silver.batch_runs` is the ledger of the micro-batches. `committed_at` is
+  Postgres `now()`, the transaction start of the batch's database phase, so the span is
+  **start-to-start**: the first batch's own fetch and validation stay outside the window and the
+  rate is an upper bound for a short session. The script measures the last uninterrupted session
+  (commits at most 60 s apart), never the whole table: averaging a 40-second drain with the hours
+  of downtime between lab runs would say nothing about the stream. The rate comes from the session
+  that carried the most events, so a straggler produced after the drain — one event, or two in
+  consecutive triggers — cannot become the headline.
 - **latency** — p50/p95 of `silver.trip_events.lag_seconds`, which is `ingested_at - emit_time`:
-  the time an event spent between the producer and Postgres. `event_time` cannot measure this,
-  since the replay carries 2024 data.
+  the time an event spent between the producer and the **Bronze**, where `ingested_at` is stamped
+  (the COPY into Postgres is outside). The percentiles cover every row in the table, not only the
+  last session; they carry one-second resolution, so they land on batch boundaries.
 - **lag** — `high-watermark - next offset written to Bronze`, per partition, from
-  `rpk topic describe`. Not from `rpk group describe`: the job resumes from the checkpoint and
-  assigns the partitions directly, so it never joins the consumer group — during a healthy run the
-  group reports `STATE Dead` with zero members. The Bronze position is the last offset the job
-  wrote, so the lag includes at most one micro-batch.
+  `rpk topic describe --format json`. Not from `rpk group describe`: the job resumes from the
+  checkpoint and assigns the partitions directly, so it never joins the consumer group — during a
+  healthy run the group reports `STATE Dead` with zero members. The Bronze position is the last
+  offset the job wrote, so the lag includes at most one micro-batch. Partitions whose two sides do
+  not line up are reported, never clamped into a fake zero: Bronze *ahead* of the topic means the
+  offsets were reset under it, and a Bronze partition missing from the topic means the topic was
+  recreated smaller.
 
 Discard is `(invalid + late + duplicates + rejected) / consumed`, printed with the split, because
 the layers differ: `invalid` is stored with `is_valid_trip = false`, while the other three never
-became rows — and a replay of already-seen event time inflates `late` without any data problem.
+became rows. It is cumulative for the lab, unlike the throughput: a replay of already-seen event
+time inflates `late` and a replay of already-stored events inflates `duplicates`, both without any
+data problem.
 
 Measured on one 200k replay from an empty lab (`RATE=0`, six partitions, `local[2]`, 10 s trigger):
 
 | Metric | Value |
 |---|---|
 | Events consumed | 200,000 |
-| Throughput | 5,445 ev/s (200,000 in 36.7 s, 5 micro-batches) |
+| Throughput (start-to-start) | 5,445 ev/s (200,000 in 36.7 s, 5 micro-batches) |
 | Latency p50 / p95 | 24.0 s / 34.0 s |
 | Lag after the drain | 0 on every partition |
 | Discard | 1.49% (2,986 invalid; no late, duplicate or rejected) |
 
-The latency is the queueing of that replay, not a steady-state floor: the producer wrote all
+The throughput window opens at the first batch's database phase, not at the first event read, so
+the end-to-end rate of that run is lower than 5,445 ev/s. The latency is the queueing of the replay,
+not a steady-state floor: the producer wrote all
 200,000 events with no rate limit and Spark read the backlog in 40k-event micro-batches, so an
 event waited behind everything produced with it. `make reconcile` closes the same run — 200,000
 Bronze offset pairs = 197,014 stored + 2,986 invalid + 0 + 0 — and `dbt build` goes green on the
