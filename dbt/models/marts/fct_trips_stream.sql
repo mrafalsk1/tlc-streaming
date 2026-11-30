@@ -1,6 +1,7 @@
 -- Gold fact: one row per valid trip from the streaming Silver layer, keyed by trip_id.
 -- Incremental by trip_id: the merge is the same idempotency guarantee Silver gets from its
 -- primary key, so a replayed batch updates a trip instead of counting it twice.
+-- on_schema_change='fail' on purpose: a new column is a conscious full refresh, never a silent alter.
 {{ config(
     materialized='incremental',
     unique_key='trip_id',

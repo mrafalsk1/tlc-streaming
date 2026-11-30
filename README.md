@@ -194,22 +194,24 @@ running, since both would share the checkpoint and the `group.id`.
 ## Gold (dbt)
 
 `make dbt-build` builds the Gold layer on Postgres 5434: the `taxi_zone_lookup` seed (265 zones, the
-same lookup the producer and the window use), the `dim_zones` dimension and the `fct_trips_stream`
-fact. The connection comes from environment variables (`DBT_HOST`, `DBT_PORT`, `DBT_USER`,
-`DBT_PASSWORD`, `DBT_DBNAME`, `DBT_SCHEMA`) with the docker-compose defaults; the profile carries no
-secret.
+ids the replayed Parquet carries as pickup and dropoff zones), the `dim_zones` dimension and the
+`fct_trips_stream` fact. The connection comes from environment variables (`DBT_HOST`, `DBT_PORT`,
+`DBT_USER`, `DBT_PASSWORD`, `DBT_DBNAME`, `DBT_SCHEMA`) with the docker-compose defaults; the
+profile has no credentials beyond those defaults.
 
 The fact is `incremental` by `trip_id` with `merge`: a replayed batch updates a trip instead of
 inserting a second row, the same idempotency Silver gets from its primary key. The model also
-creates a unique index on `trip_id`, so a wrong incremental filter cannot leave duplicates behind.
-The filter itself reads `ingested_at >= max(ingested_at)` of the target; the merge makes the
-boundary rows harmless.
+creates a unique index on `trip_id`, so a wrong filter fails the build instead of leaving duplicates
+behind. The filter itself reads `ingested_at >= max(ingested_at)` of the target; the merge makes the
+boundary rows harmless. A singular test (`assert_fct_covers_silver`) fails the build if any valid
+Silver trip at or below that watermark is missing from the fact — the filter is anchored on the
+target, so a row that entered Silver with an older timestamp would otherwise be skipped silently.
 
 Measured on the 100k Silver (98,421 valid trips): the first build inserted **98,421 rows**, the
 second merged **7 rows** (the tail of the last batch) and the table stayed at **98,421 rows /
-98,421 distinct `trip_id`**. `dbt build` reports **13 nodes green** (1 seed, 2 models, 10 data
-tests, 2 of them on the Silver source). `DBT_SELECT="fct_trips_stream+" make dbt-build` narrows the
-run to the fact.
+98,421 distinct `trip_id`**. `dbt build` reports **15 nodes green** (1 seed, 2 models, 12 data
+tests: 2 on the Silver source, 1 singular, the rest generic). `DBT_SELECT="fct_trips_stream+" make
+dbt-build` narrows the run to the fact.
 
 ## Design decisions
 

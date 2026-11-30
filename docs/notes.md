@@ -544,12 +544,24 @@ lido até o fim é outra pergunta (comparar os end offsets).
 `DBT_PASSWORD`, `DBT_DBNAME`, `DBT_SCHEMA`), com os defaults do docker-compose — nenhum segredo no
 arquivo.
 
-- `taxi_zone_lookup` é seed (265 zonas, a mesma lookup do producer e da janela), `dim_zones` é uma
-  view sobre o seed e `fct_trips_stream` é incremental por `trip_id` com `merge` (Postgres 16).
+- `taxi_zone_lookup` é seed (265 zonas, os ids que o Parquet replicado carrega como PULocationID e
+  DOLocationID), `dim_zones` é uma tabela a partir do seed e `fct_trips_stream` é incremental por
+  `trip_id` com `merge` (Postgres 16).
 - O filtro incremental é `ingested_at >= max(ingested_at)` do alvo; o merge faz as linhas de
-  fronteira serem inofensivas. O modelo ainda cria um índice único em `trip_id`: nem um filtro
-  errado deixa duplicata na tabela.
-- Medido no Silver de 100k (98.421 válidos): a 1ª build insere **98.421** linhas; a 2ª faz `MERGE 7`
-  (o rabo do último lote) e a tabela continua **98.421 linhas / 98.421 `trip_id` distintos**.
-  `dbt build`: **13 nós verdes** (1 seed, 2 models, 10 testes — 2 deles na source Silver).
-- `DBT_SELECT="fct_trips_stream+" make dbt-build` reduz ao fato (não rebuila o seed).
+  fronteira serem inofensivas. O modelo cria um índice único em `trip_id`: um filtro errado quebra a
+  build (o `CREATE UNIQUE INDEX` falha) em vez de deixar duplicata silenciosa. `on_schema_change` é
+  `fail` de propósito: coluna nova exige full refresh consciente.
+- O filtro é ancorado no alvo e o writer atual é único (`current_timestamp()` no upsert), então uma
+  linha que entrasse no Silver com `ingested_at` menor que o máximo já materializado ficaria fora
+  para sempre. O teste singular `dbt/tests/assert_fct_covers_silver.sql` fecha a conta: toda viagem
+  válida até o watermark do fato tem que estar no fato (limitado pelo watermark, para não correr com
+  o stream gravando). Duplicata continua coberta pelo `unique`.
+- `relationships` de `fct_trips_stream.pickup_zone_id` -> `dim_zones.zone_id` (hoje 0 órfãos, faixa
+  1..265).
+- Medido no Silver de 100k (98.421 válidos): a 1ª build insere **98.421** linhas; as seguintes fazem
+  `MERGE 7` (o rabo do último lote) e a tabela continua **98.421 linhas / 98.421 `trip_id`
+  distintos**. `dbt build`: **15 nós verdes** (1 seed, 2 models, 12 testes — 2 na source Silver, 1
+  singular).
+- `DBT_SELECT="fct_trips_stream+" make dbt-build` reduz ao fato (não rebuila o seed). O caminho
+  normal é `make dbt-build` inteiro; a seleção estreita pressupõe o `dim_zones` já construído (o
+  teste de relacionamento depende dele).

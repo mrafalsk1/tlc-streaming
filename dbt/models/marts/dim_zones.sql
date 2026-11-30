@@ -1,5 +1,8 @@
 -- Gold dimension: the TLC zone lookup, one row per zone_id.
--- The seed holds the same 265 zones the producer and the Silver window use (taxi_zone_lookup.csv).
+-- The replayed Parquet carries these ids as PULocationID/DOLocationID; this dimension is what the
+-- Gold tables join against (the stream itself never reads the lookup).
+{{ config(materialized='table') }}
+
 select
     location_id as zone_id,
     borough,

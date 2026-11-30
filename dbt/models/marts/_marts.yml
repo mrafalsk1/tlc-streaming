@@ -28,3 +28,7 @@ models:
       - name: pickup_zone_id
         data_tests:
           - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_zones')
+                field: zone_id
