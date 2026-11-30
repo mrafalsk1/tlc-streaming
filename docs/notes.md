@@ -354,9 +354,9 @@ exige `dropoff_at`). A janela é **recalculada** no Postgres, para as janelas qu
 `silver.trip_events` — na mesma transação do upsert (`_WINDOW_SQL` em `streaming/silver.py`). Limites
 alinhados ao epoch (`date_bin`), o mesmo limite do `window()` do Spark porque 5 min divide a hora.
 
-### Desvio do plano
+### Por que a janela é recalculada no Postgres
 
-O plano pedia agregação em Spark com `outputMode("update")` e watermark de 15 min. Trocado, e o
+A alternativa era agregar em Spark com `outputMode("update")` e watermark de 15 min. Foi trocada, e o
 motivo é mecânico: agregado só do lote não consegue ser correto **e** reexecutável ao mesmo tempo —
 substituir o valor apaga a contribuição dos lotes anteriores; somar conta duas vezes quando o
 checkpoint reexecuta o lote. Recalcular da fonte é idempotente por construção (reexecução reescreve
@@ -560,22 +560,36 @@ arquivo.
   1..265).
 - `agg_zone_hourly` e `agg_payment_behavior` são `table` reconstruídas do fato a cada build (tabelas
   pequenas: `group by` inteiro é mais barato e mais simples que rastrear mudanças linha a linha).
+  `agg_zone_hourly` faz `left join` em `dim_zones`: o join não descarta viagem; zona fora da dimensão
+  vira `borough` NULL e quebra o `not_null`/`relationships`, não o total.
   Dois singulares cobram o contrato: `assert_zone_hourly_grain` falha se um par (hora, zona) repetir;
   `assert_aggs_match_fact` falha se a soma de `trips` ou de `revenue` dos dois agregados divergir do
   fato. Os dois foram testados por sabotagem: uma linha duplicada quebrou o de grão, uma linha
-  apagada quebrou o de reconciliação.
+  apagada quebrou o de reconciliação. O de reconciliação cobre **totais**, não atribuição: uma viagem
+  contada na zona/hora errada mantém as somas iguais.
 - `accepted_values` em `fct_trips_stream.payment_type` (0..4, medido no Silver: 1=67.327, 2=18.139,
-  0=11.363, 4=1.049, 3=543) faz um código novo quebrar a build em vez de entrar no agregado.
+  0=11.363, 4=1.049, 3=543) faz um código novo quebrar a build em vez de entrar no agregado. NULL o
+  teste ignora (`NULL not in (...)` não retorna linha); um `payment_type` nulo morre no `not_null` de
+  `agg_payment_behavior`.
+- Em `agg_payment_behavior` as razões são frações, não porcentagem: `trip_share` (0,6841 no cartão),
+  `tip_rate` (0,930) e a contagem `trips_with_tip`. O dinheiro tem **1 gorjeta em 18.139** viagens: a
+  taxa arredonda para 0,000 e só a contagem mostra o fato. Gorjeta NULL conta como sem gorjeta.
 - Medido no Silver de 100k (98.421 válidos): a 1ª build insere **98.421** linhas; as seguintes fazem
   `MERGE 7` (o rabo do último lote) e a tabela continua **98.421 linhas / 98.421 `trip_id`
-  distintos**. `agg_zone_hourly`: **3.994 linhas**, 235 zonas, 40 horas, pico de **479 viagens** na
-  zona 79 (Manhattan); `agg_payment_behavior`: **5 linhas** (cartão 68,41% das viagens, 93,0% delas
-  com gorjeta; dinheiro 18,43%, sem gorjeta). Ambos somam **98.421 viagens** e
-  **US$ 3.057.192,10** de receita. `dbt build`: **27 nós verdes** (1 seed, 4 models, 22 testes — 2 na
-  source Silver, 3 singulares).
+  distintos**. `agg_zone_hourly`: **3.994 linhas**, 235 zonas, 40 horas distintas — 3.990 linhas e 37
+  horas dentro da janela replicada (as outras 4 são viagens da fonte datadas de 2002/2009), pico de
+  **479 viagens** na zona 79 (Manhattan); `agg_payment_behavior`: **5 linhas** (cartão 68,41% das
+  viagens e 62.626 de 67.327 com gorjeta; dinheiro 18,43% e 1 de 18.139 com gorjeta). Ambos somam
+  **98.421 viagens** e **US$ 3.057.192,10** de receita. `dbt build`: **27 nós verdes** (1 seed, 4
+  models, 22 testes — 2 na source Silver, 3 singulares).
 - CI (`.github/workflows/ci.yml`): ruff + pytest + `dbt parse` em Python 3.12/JDK 21, sem serviço de
-  banco. `dbt build` não roda no CI porque os modelos leem `silver.*` e o Postgres do runner está
-  vazio (falharia por relação inexistente); a build fica como evidência local.
-- `DBT_SELECT="fct_trips_stream+" make dbt-build` reduz ao fato (não rebuila o seed). O caminho
-  normal é `make dbt-build` inteiro; a seleção estreita pressupõe o `dim_zones` já construído (o
-  teste de relacionamento depende dele).
+  banco. `dbt parse` valida que o projeto compila (YAML, Jinja, refs), não a semântica Postgres do
+  SQL — os singulares só rodam contra o banco do lab. `dbt build` não roda no CI porque os modelos leem
+  `silver.*` e o Postgres do runner está vazio (falharia por relação inexistente).
+- `DBT_SELECT="fct_trips_stream+" make dbt-build` rebuila o fato **e os dois agregados** (o `+`
+  seleciona os filhos também), sem reexecutar o seed. O caminho normal é `make dbt-build` inteiro; a
+  seleção estreita pressupõe `dim_zones` construído (o teste `relationships` depende dele).
+- Risco latente: `total_amount`/`tip_amount` podem ser NULL no Silver (a validação não os exige) e
+  `sum()` os ignora; a receita encolheria em silêncio e o singular de reconciliação, que compara
+  somas, não notaria. Hoje são 0 NULLs nos 98.421. Se aparecerem, a decisão é invalidar no Silver ou
+  tratar de propósito — não deixar a receita sumir sem registro.

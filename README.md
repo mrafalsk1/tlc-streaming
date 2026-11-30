@@ -227,16 +227,19 @@ fail.
 
 Measured on the 100k Silver (98,421 valid trips): the fact's first build inserted **98,421 rows**, the
 second merged **7 rows** (the tail of the last batch) and the table stayed at **98,421 rows / 98,421
-distinct `trip_id`**. `agg_zone_hourly` has **3,994 rows** over 235 zones and 40 hours (busiest hour:
-**479 trips** in zone 79, Manhattan); `agg_payment_behavior` has **5 rows** (credit card: 68.41% of the
-trips, 93.0% of them tipped; cash: 18.43% and no tip); both aggregates add up to exactly **98,421
-trips** and **US$ 3,057,192.10** of revenue. `dbt build` reports **27 nodes green** (1 seed, 4 models,
-22 data tests: 2 on the Silver source, 3 singular, the rest generic).
-`DBT_SELECT="fct_trips_stream+" make dbt-build` narrows the run to the fact.
+distinct `trip_id`**. `agg_zone_hourly` has **3,994 rows** over 235 zones and 40 distinct hours — 3,990
+of those rows and 37 of those hours sit inside the replayed window; the rest are four source trips
+dated 2002/2009 (busiest hour: **479 trips** in zone 79, Manhattan). `agg_payment_behavior` has **5
+rows** (credit card: 68.41% of the trips, 93.0% of them with a tip; cash: 18.43%, 1 of 18,139 with a
+tip). Both aggregates add up to exactly **98,421 trips** and **US$ 3,057,192.10** of revenue.
+`dbt build` reports **27 nodes green** (1 seed, 4 models, 22 data tests: 2 on the Silver source, 3
+singular, the rest generic). `DBT_SELECT="fct_trips_stream+" make dbt-build` rebuilds the fact and its
+two aggregates (the trailing `+` selects the children too) without re-running the seed.
 
 CI (`.github/workflows/ci.yml`) runs ruff, pytest and `dbt parse` on Python 3.12 with no database
 service: the models read `silver.*`, so a `dbt build` against an empty Postgres would fail on a missing
-relation. The build stays as local evidence.
+relation. `dbt parse` checks that the project compiles (YAML, Jinja, refs), not the Postgres semantics
+of the SQL; the singular tests only run against the lab database. The build stays as local evidence.
 
 ## Design decisions
 

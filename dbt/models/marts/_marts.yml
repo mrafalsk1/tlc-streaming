@@ -56,7 +56,7 @@ models:
           - not_null
 
   - name: agg_payment_behavior
-    description: Trips, revenue and tip behaviour per TLC payment_type, rebuilt from the fact.
+    description: Trips, revenue and tip behaviour per TLC payment_type; shares and rates are fractions in [0, 1].
     columns:
       - name: payment_type
         data_tests:

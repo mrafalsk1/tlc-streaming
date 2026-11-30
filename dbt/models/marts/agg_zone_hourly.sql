@@ -1,7 +1,8 @@
 -- Gold aggregate: demand per pickup zone and hour, rebuilt from the fact on every build.
 -- Full refresh on purpose: the table is small, and a plain `group by` is the cheapest way to stay
--- consistent with the fact. The singular test `assert_aggs_match_fact` keeps the totals equal to
--- it, so a join that drops rows fails the build instead of shrinking the numbers quietly.
+-- consistent with the fact. The left join never drops a trip: a zone missing from dim_zones shows up
+-- as a NULL borough and fails the not_null / relationships tests. A filter that dropped or duplicated
+-- rows would fail the singular tests (totals against the fact, and the (hour, zone) grain).
 {{ config(materialized='table') }}
 
 select
