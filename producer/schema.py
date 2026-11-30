@@ -158,6 +158,38 @@ DIRTY_KINDS: tuple[str, ...] = (
 FARE_CEILING = 10_000.0
 
 
+def shifted_event(
+    base: Mapping[str, Any], delta: timedelta, emit_time: datetime
+) -> dict[str, Any]:
+    """Copy of ``base`` with ``event_time``/``dropoff_at`` moved by ``delta``.
+
+    Both timestamps move together, so the trip duration is preserved. The ``trip_id`` is left to
+    the caller: every injection changes fields the identity is built from.
+    """
+    event = dict(base)
+    event["event_time"] = format_naive(datetime.fromisoformat(base["event_time"]) + delta)
+    dropoff_at = base["dropoff_at"]
+    event["dropoff_at"] = (
+        None
+        if dropoff_at is None
+        else format_naive(datetime.fromisoformat(dropoff_at) + delta)
+    )
+    event["emit_time"] = emit_time.isoformat(timespec="milliseconds")
+    return event
+
+
+def refresh_trip_id(event: dict[str, Any]) -> dict[str, Any]:
+    """Recompute the ``trip_id`` after the identity fields changed."""
+    event["trip_id"] = make_trip_id(
+        event["event_time"],
+        event["dropoff_at"],
+        event["pickup_zone_id"],
+        event["dropoff_zone_id"],
+        event["total_amount"],
+    )
+    return event
+
+
 def build_dirty_event(
     base: Mapping[str, Any], seq: int, emit_time: datetime
 ) -> dict[str, Any]:
@@ -169,16 +201,7 @@ def build_dirty_event(
     ``DIRTY_KINDS``, so an injection of 4 already covers every invalidity rule.
     """
     kind = DIRTY_KINDS[seq % len(DIRTY_KINDS)]
-    shift = timedelta(seconds=seq + 1)
-    event_time = datetime.fromisoformat(base["event_time"]) + shift
-    dropoff_at = base["dropoff_at"]
-    if dropoff_at is not None:
-        dropoff_at = format_naive(datetime.fromisoformat(dropoff_at) + shift)
-
-    event = dict(base)
-    event["event_time"] = format_naive(event_time)
-    event["dropoff_at"] = dropoff_at
-    event["emit_time"] = emit_time.isoformat(timespec="milliseconds")
+    event = shifted_event(base, timedelta(seconds=seq + 1), emit_time)
 
     if kind == "pickup_zone_null":
         event["pickup_zone_id"] = None
@@ -190,11 +213,21 @@ def build_dirty_event(
     else:  # fare_over_ceiling
         event["total_amount"] = FARE_CEILING + seq + 1
 
-    event["trip_id"] = make_trip_id(
-        event["event_time"],
-        event["dropoff_at"],
-        event["pickup_zone_id"],
-        event["dropoff_zone_id"],
-        event["total_amount"],
-    )
-    return event
+    return refresh_trip_id(event)
+
+
+def build_late_event(
+    base: Mapping[str, Any], seconds: int, emit_time: datetime
+) -> dict[str, Any]:
+    """Straggler event: ``base`` with ``event_time`` ``seconds`` in the past.
+
+    Only the timestamps move, so the event keeps the base's payload and validity; the ``trip_id``
+    is recomputed. If the shifted payload happens to match another trip's identity, the event is a
+    late report of it: the late filter runs before the upsert, so ``late_dropped`` still counts it.
+    Once the stream's watermark is more than the late tolerance past ``event_time``, the Silver must
+    drop it while the Bronze keeps it.
+    """
+    if seconds <= 0:
+        raise ValueError("the late shift must be positive: 0 would repeat the base event")
+    event = shifted_event(base, -timedelta(seconds=seconds), emit_time)
+    return refresh_trip_id(event)

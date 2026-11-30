@@ -498,3 +498,41 @@ por partição): os lotes saem 49.998 + 49.996 + 6.
 Depois deste teste o lab fica com o cenário **limpo** (100.000 eventos, sem `--dupes/--dirty`): os
 números de 100.150 dos capítulos anteriores exigem `make produce DUPES=50 DIRTY=100` para serem
 reproduzidos.
+
+## Late data e reconciliação
+
+`--late-seconds N` fecha o replay com um evento cujo `event_time` é `N` segundos antes do último
+evento real (mesma zona e tarifa, duração preservada; a validade é herdada da base e o `trip_id` é
+recalculado). Se a identidade deslocada coincidir com outra corrida do replay, ele é um relato
+atrasado dela: o filtro de atraso roda antes do upsert, então ainda conta como `late_dropped`. O log
+traz `event_time` e `trip_id`; o replay de 100k com `LATE=1200` fecha a conta:
+
+- lotes **49.996 + 49.997 + 8**: o replay é produzido mais rápido do que o stream consome, então o
+  teto de 50k corta dois prefixos e a sobra (8 eventos, o fim de cada partição) carrega o atrasado;
+- ele entra no Bronze **1 vez** e no Silver **0**; `late_dropped = 1` e a janela (zona 236, 10:40)
+  fica com **24** corridas — as 24 linhas válidas gravadas nela, não 25;
+- Bronze **100.001** linhas / 18 arquivos / **100.001** pares `(partition, offset)` (0 repetidos);
+  Silver **100.000 = 100.000 `trip_id`** (98.421 válidos, 1.579 inválidos); janelas 21.238 com
+  `sum(trips) = 98.421`; `consumed = 100.001`, `duplicates_dropped = 0`, `rejected = 0`;
+- `100.001 = 98.421 + 1.579 + 1 + 0 + 0`: a igualdade fecha a partir do Bronze cru deduplicado.
+
+`scripts/reconcile.py` + `make reconcile` rodam a conta inteira (pyarrow no Parquet, psycopg no
+Postgres), imprimem todas as checagens e saem com status 1 se alguma falhar; o relatório e a query
+ficam em `docs/reconciliation.md`. A igualdade cobre o que o stream **consumiu** — que o tópico foi
+lido até o fim é outra pergunta (comparar os end offsets).
+
+### O que doeu
+
+- O atrasado só é classificado quando o lote anterior já commitou um watermark à frente dele. Com o
+  replay inteiro no primeiro micro-lote o watermark é `NULL` e nada é atrasado; por isso `LIMIT >
+  50000` (dois prefixos + sobra) e o evento no fim do replay.
+- O event-time do replay cobre ~35 h em 2,2 s; um lote de 50k carrega ~17 h de event-time. Um evento
+  20 min atrás do fim estaria **à frente** do watermark de um lote anterior de 17 h e não seria
+  atrasado — a sobra de 8 eventos é o que põe o straggler num lote posterior ao do fim real.
+- `late_dropped` não vem do Spark: o filtro é o nosso, antes de qualquer operador stateful, e o
+  contador sai do lote filtrado (`consumed - accepted`).
+- A janela é `date_bin('5 minutes', ...)` no Postgres 16; o `window_start` que o Spark grava começa
+  no múltiplo de 5 min, então a consulta bate exata.
+- `--late-seconds` tem teto de um mês (`MAX_LATE_BACK_S`) e `0` desliga: um valor absurdo estouraria
+  o `datetime` **depois** do replay inteiro, e `0` devolveria o próprio evento base (mesmo `trip_id`,
+  ou seja, duplicata). A função recusa `seconds <= 0`.

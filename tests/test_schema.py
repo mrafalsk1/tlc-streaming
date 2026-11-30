@@ -15,6 +15,7 @@ from producer.schema import (
     FARE_CEILING,
     build_dirty_event,
     build_event,
+    build_late_event,
     dumps,
     make_trip_id,
     partition_key,
@@ -149,3 +150,39 @@ def test_dirty_handles_null_dropoff_without_mutating_base() -> None:
     assert zero_duration["dropoff_at"] == zero_duration["event_time"]
     assert build_dirty_event(base, 0, EMIT)["dropoff_at"] is None  # keeps the null
     assert base == snapshot
+
+
+def test_late_event_moves_back_by_the_requested_seconds() -> None:
+    base = build_event(row(), EMIT)
+    late = build_late_event(base, 1200, EMIT)
+
+    assert tuple(late) == EVENT_FIELDS
+    assert datetime.fromisoformat(late["event_time"]) == datetime.fromisoformat(
+        base["event_time"]
+    ) - timedelta(seconds=1200)
+    assert datetime.fromisoformat(late["dropoff_at"]) == datetime.fromisoformat(
+        base["dropoff_at"]
+    ) - timedelta(seconds=1200)
+    # same payload and duration: only the timestamps change, so validity is the base's
+    assert late["fare_amount"] == base["fare_amount"]
+    assert late["total_amount"] == base["total_amount"]
+    assert late["pickup_zone_id"] == base["pickup_zone_id"]
+    assert late["trip_id"] != base["trip_id"]
+
+
+def test_late_event_keeps_null_dropoff_without_mutating_base() -> None:
+    base = build_event(row(tpep_dropoff_datetime=None), EMIT)
+    snapshot = deepcopy(base)
+
+    late = build_late_event(base, 60, EMIT)
+
+    assert late["dropoff_at"] is None
+    assert base == snapshot
+
+
+def test_late_event_requires_a_positive_shift() -> None:
+    base = build_event(row(), EMIT)
+
+    # 0 would be the base event again (same trip_id): the flag contract is a straggler
+    with pytest.raises(ValueError):
+        build_late_event(base, 0, EMIT)

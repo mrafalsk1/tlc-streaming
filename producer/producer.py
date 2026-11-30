@@ -7,8 +7,10 @@ chronological order (which is what keeps almost every event from being born "lat
 zone, ``acks=all`` + idempotence (the replay must be reproducible: same events, same ``trip_id``).
 
 ``--rate 0`` disables the throttle and ``--limit 0`` replays the whole files. ``--dupes N`` resends
-N events (same payload, same ``trip_id``) and ``--dirty N`` injects N invalid events with a unique
-id — both flags exist so the Silver can prove dedup and validation for real.
+N events (same payload, same ``trip_id``), ``--dirty N`` injects N invalid events with a unique id
+and ``--late-seconds N`` ends the replay with one event ``N`` seconds behind the last
+``event_time`` — the flags exist so the Silver can prove dedup, validation and the late filter for
+real.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from producer.schema import (
     SOURCE_COLUMNS,
     build_dirty_event,
     build_event,
+    build_late_event,
     dumps,
     partition_key,
 )
@@ -53,6 +56,9 @@ ABORT_AFTER_FAILURES = 100
 # filter uses 10 min; 5 min of headroom keep the dirty event from pushing the max and making the
 # following real events look late (the opposite of the injection goal).
 MAX_DIRTY_AHEAD_S = 300
+# `--late-seconds` goes back from the last event_time. Beyond a month it is no longer a straggler
+# test, it is a typo (and datetime overflows on absurd values after the whole replay was sent).
+MAX_LATE_BACK_S = 30 * 24 * 60 * 60
 
 
 class AbortReplay(RuntimeError):
@@ -86,6 +92,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0,
         help=f"invalid events to inject, reasons cycling through DIRTY_KINDS (max {MAX_DIRTY_AHEAD_S})",
     )
+    parser.add_argument(
+        "--late-seconds",
+        type=int,
+        default=0,
+        help="end the replay with one event this many seconds behind the last event_time (0 = off)",
+    )
     parser.add_argument("--log-every", type=float, default=5.0, help="ev/s log interval")
     args = parser.parse_args(argv)
     if args.rate < 0:
@@ -96,6 +108,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--dupes cannot be negative")
     if args.dirty < 0:
         parser.error("--dirty cannot be negative")
+    if args.late_seconds < 0:
+        parser.error("--late-seconds cannot be negative")
+    if args.late_seconds > MAX_LATE_BACK_S:
+        parser.error(
+            f"--late-seconds maximum is {MAX_LATE_BACK_S} (one month): the flag injects a "
+            "straggler, not an event from another dataset"
+        )
     if args.dirty > MAX_DIRTY_AHEAD_S:
         parser.error(
             f"--dirty maximum is {MAX_DIRTY_AHEAD_S}: the dirty event shifts event_time up to N s "
@@ -181,6 +200,7 @@ def run(args: argparse.Namespace) -> int:
     sent = 0
     dupes_sent = 0
     dirty_sent = 0
+    late_sent = 0
     skipped = 0
     started = time.monotonic()
     paced_start: float | None = None
@@ -242,9 +262,21 @@ def run(args: argparse.Namespace) -> int:
             while dirty_sent < args.dirty:
                 send(build_dirty_event(last_event, dirty_sent, datetime.now(UTC)))
                 dirty_sent += 1
-        elif args.dupes or args.dirty:
+            if args.late_seconds:
+                # Last message of the replay: the stream is at the tail, so this straggler is behind
+                # the watermark it already committed and must be dropped by the Silver.
+                late = build_late_event(last_event, args.late_seconds, datetime.now(UTC))
+                log.info(
+                    "late injection: event_time=%s (%ds behind the last real event), trip_id=%s",
+                    late["event_time"],
+                    args.late_seconds,
+                    late["trip_id"],
+                )
+                send(late)
+                late_sent = 1
+        elif args.dupes or args.dirty or args.late_seconds:
             log.warning(
-                "no real event to anchor the injection: 0 of %d duplicates and 0 of %d dirty",
+                "no real event to anchor the injection: 0 of %d duplicates, 0 of %d dirty, 0 late",
                 args.dupes,
                 args.dirty,
             )
@@ -260,14 +292,15 @@ def run(args: argparse.Namespace) -> int:
             )
 
     elapsed = time.monotonic() - started
-    total = sent + dupes_sent + dirty_sent
+    total = sent + dupes_sent + dirty_sent + late_sent
     log.info(
-        "done: %d sent, %d duplicates, %d dirty, %d skipped (null pickup), "
+        "done: %d sent, %d duplicates, %d dirty, %d late, %d skipped (null pickup), "
         "%d delivery failures, %d unconfirmed, in %.1fs = %.0f ev/s real "
         "(%.0f ev/s at the broker)",
         sent,
         dupes_sent,
         dirty_sent,
+        late_sent,
         skipped,
         delivery_failures,
         pending,

@@ -3,11 +3,13 @@ COMPOSE := docker compose
 TOPIC ?= trips.raw
 
 # Sample replay. Full run: `make produce RATE=0 LIMIT=0`.
-# DUPES/DIRTY inject duplicates and invalid events: `make produce DUPES=50 DIRTY=100`.
+# DUPES/DIRTY inject duplicates and invalid events; LATE ends the replay with a straggler:
+# `make produce DUPES=50 DIRTY=100 LATE=1200`.
 RATE ?= 500
 LIMIT ?= 20000
 DUPES ?= 0
 DIRTY ?= 0
+LATE ?= 0
 RAW_DIR ?= $(HOME)/projetos/tlc-elt/data/raw
 
 # Spark → Bronze job. `STREAM_ARGS="--available-now"` processes what exists and exits.
@@ -42,7 +44,7 @@ produce: ## Replay TLC Parquet into trips.raw (RATE=500 LIMIT=20000; 0 = no limi
 	@$(COMPOSE) exec -T redpanda rpk cluster info >/dev/null 2>&1 || { echo "redpanda is down — run 'make up'"; exit 1; }
 	@parts=$$($(COMPOSE) exec -T redpanda rpk topic describe $(TOPIC) 2>/dev/null | awk '$$1 == "PARTITIONS" {print $$2}'); \
 	  test "$$parts" = "6" || { echo "topic $(TOPIC) has partitions=$${parts:-0} (expected 6) — run 'make topic'"; exit 1; }
-	@uv run python producer/producer.py --rate $(RATE) --limit $(LIMIT) --dupes $(DUPES) --dirty $(DIRTY) --topic $(TOPIC) --raw-dir $(RAW_DIR)
+	@uv run python producer/producer.py --rate $(RATE) --limit $(LIMIT) --dupes $(DUPES) --dirty $(DIRTY) --late-seconds $(LATE) --topic $(TOPIC) --raw-dir $(RAW_DIR)
 
 test: ## Run the pytest of the producer and the streaming job
 	@uv run pytest -q
@@ -104,10 +106,13 @@ restart-test: ## kill -9 mid-stream, restart from the checkpoint and compare (la
 counters: ## Show the incremental Silver counters
 	@test -f data/state/counters.json && uv run python -m json.tool data/state/counters.json || echo "no counters yet"
 
+reconcile: ## Close Bronze x Silver x counters (needs the stream drained)
+	@uv run python scripts/reconcile.py
+
 ps: ## Container status
 	@$(COMPOSE) ps
 
 logs: ## Redpanda logs
 	@$(COMPOSE) logs -f redpanda
 
-.PHONY: help up down clean topic produce test lint venv deps check-java smoke jars stream bronze bronze-reset silver silver-reset silver-stats windows windows-backfill counters ps logs restart-test
+.PHONY: help up down clean topic produce test lint venv deps check-java smoke jars stream bronze bronze-reset silver silver-reset silver-stats windows windows-backfill counters reconcile ps logs restart-test

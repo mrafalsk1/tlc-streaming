@@ -68,7 +68,7 @@ def test_pace_sleeps_only_the_remaining_time(monkeypatch: pytest.MonkeyPatch) ->
     assert slept == []
 
 
-@pytest.mark.parametrize("flag", ["--rate", "--limit", "--dupes", "--dirty"])
+@pytest.mark.parametrize("flag", ["--rate", "--limit", "--dupes", "--dirty", "--late-seconds"])
 def test_parse_args_rejects_negative(flag: str) -> None:
     with pytest.raises(SystemExit):
         replay.parse_args([flag, "-1"])
@@ -77,6 +77,12 @@ def test_parse_args_rejects_negative(flag: str) -> None:
 def test_parse_args_caps_dirty_ahead_of_the_late_window() -> None:
     with pytest.raises(SystemExit):
         replay.parse_args(["--dirty", str(replay.MAX_DIRTY_AHEAD_S + 1)])
+
+
+def test_parse_args_caps_the_late_shift() -> None:
+    assert replay.parse_args(["--late-seconds", "0"]).late_seconds == 0
+    with pytest.raises(SystemExit):
+        replay.parse_args(["--late-seconds", str(replay.MAX_LATE_BACK_S + 1)])
 
 
 class FakeProducer:
@@ -175,6 +181,74 @@ def test_run_injects_dupes_and_dirty(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert dirty[1]["dropoff_at"] == dirty[1]["event_time"]
     assert dirty[2]["fare_amount"] < 0
     assert dirty[3]["total_amount"] > 10_000
+
+
+def test_run_injects_a_late_event_after_the_replay(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = write_parquet(
+        tmp_path / "month.parquet",
+        [
+            datetime(2024, 1, 1, 0, 1),
+            datetime(2024, 1, 1, 0, 2),
+            datetime(2024, 1, 1, 0, 3),
+        ],
+    )
+
+    assert run_replay(monkeypatch, path, "--late-seconds", "1200") == 0
+
+    events = [json.loads(value) for _, _, value in FakeProducer.instances[-1].messages]
+    assert len(events) == 4
+    assert [event["event_time"] for event in events[:3]] == [
+        "2024-01-01T00:01:00",
+        "2024-01-01T00:02:00",
+        "2024-01-01T00:03:00",
+    ]
+    late = events[-1]
+    # 20 min behind the last real event, and a new id: a straggler, not a duplicate
+    assert late["event_time"] == "2023-12-31T23:43:00"
+    assert late["trip_id"] not in {event["trip_id"] for event in events[:3]}
+    assert tuple(late) == EVENT_FIELDS
+    # the injected event is stamped at send time, not with the base's emit_time
+    assert late["emit_time"] >= events[0]["emit_time"]
+
+
+def test_run_sends_the_late_event_after_dupes_and_dirty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = write_parquet(
+        tmp_path / "month.parquet",
+        [
+            datetime(2024, 1, 1, 0, 1),
+            datetime(2024, 1, 1, 0, 2),
+            datetime(2024, 1, 1, 0, 3),
+        ],
+    )
+
+    assert run_replay(monkeypatch, path, "--dupes", "2", "--dirty", "2", "--late-seconds", "60") == 0
+
+    events = [json.loads(value) for _, _, value in FakeProducer.instances[-1].messages]
+    # send order: e1, dup(e1), dirty(0), e2, dup(e2), dirty(1), e3, late
+    assert len(events) == 8
+    assert events[-1]["event_time"] == "2024-01-01T00:02:00"  # 60 s behind e3
+    assert events[-1]["emit_time"] >= events[-2]["emit_time"]
+
+
+def test_run_keeps_the_replay_only_when_the_late_shift_is_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = write_parquet(
+        tmp_path / "month.parquet",
+        [
+            datetime(2024, 1, 1, 0, 1),
+            datetime(2024, 1, 1, 0, 2),
+            datetime(2024, 1, 1, 0, 3),
+        ],
+    )
+
+    assert run_replay(monkeypatch, path, "--late-seconds", "0") == 0
+
+    assert len(FakeProducer.instances[-1].messages) == 3
 
 
 def test_run_fails_when_limit_is_not_reached(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -11,7 +11,7 @@ they are measured — nothing in this README is estimated.
 
 ```
 Parquet TLC
-   │  producer (replay in pickup_at order, rate limited)        ← implemented (replay, pacing, --dupes/--dirty)
+   │  producer (replay in pickup_at order, rate limited)        ← implemented (replay, pacing, --dupes/--dirty/--late-seconds)
    ▼
 Redpanda  topic: trips.raw (6 partitions, key = pickup_zone_id, retention 24h)
    │
@@ -38,6 +38,7 @@ make produce # replays a 20k-event sample at 500 ev/s (RATE=0 LIMIT=0 for the fu
 make stream  # Spark consumes trips.raw into Bronze and Silver (Ctrl+C stops; STREAM_ARGS=--available-now drains and exits)
 make bronze  # counts the Bronze with pyarrow, no JVM (BRONZE_ARGS=--check for nulls/repeated offsets)
 make counters     # incremental Silver counters (invalid / late / duplicates / rejected)
+make reconcile    # closes Bronze x Silver x counters (stop the job first)
 make silver-stats # Silver row counts (rows, distinct trip_ids, invalid)
 make windows      # zone window totals + the reconciliation against the valid Silver rows
 make windows-backfill # rebuild zone_demand_5min from trip_events (repair; stop the job first)
@@ -49,7 +50,8 @@ make down    # keeps the volumes
 
 `make produce DUPES=50 DIRTY=100` injects exact duplicates and invalid events (the Silver dedup and
 validation proof needs them in a known amount; naturally invalid rows also exist in the TLC data and
-are counted too).
+are counted too). `LATE=1200` ends the replay with one event 20 min behind the last `event_time`,
+the straggler the late filter drops once the watermark has passed it.
 
 ## Bronze
 
@@ -114,6 +116,12 @@ counters and the zone windows stay unchanged — the ledger absorbs the replay. 
 contract: `pickup_at` is the naive New York wall clock (min `2002-12-31 22:59:39`, the TLC outlier;
 max `2024-01-02 11:02:23`); `lag_seconds` is `ingested_at - emit_time` and depends on the backlog of
 the run, so the steady-state latency numbers come with the metrics, not from this drain.
+
+The same accounting from the raw Bronze, with the late filter exercised: a 100k replay produced
+ahead of the stream (`RATE=0`) plus one event 20 min behind the last `event_time` (`LATE=1200`)
+gives **100,001 Bronze pairs = 98,421 valid + 1,579 invalid + 1 late**, zero duplicates. The
+straggler is in Bronze once and in Silver zero times; `make reconcile` runs the whole check and
+`docs/reconciliation.md` carries the query and the measured numbers.
 
 ## Zone window
 
