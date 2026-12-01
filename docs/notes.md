@@ -664,6 +664,12 @@ sobrou no Silver.
 
 ### O que doeu
 
+- O replay com `--rate` travou por 5.927 s depois do primeiro mês: o pacer re-ancorava no começo de
+  cada arquivo mantendo a contagem cumulativa, então a primeira mensagem de fevereiro "devia" ao
+  relógio tudo o que já tinha sido enviado. O `Pacer` agora carrega a contagem que já está no
+  relógio no re-âncora, com teste de regressão na borda (espera <1 s em vez de `sent / rate`).
+  `--rate 0` nunca passou por isso porque não dorme; os replays curtos de validação também não,
+  porque não chegavam à borda de um mês.
 - Medir num lab reaproveitado não serve: o producer sempre recomeça do primeiro Parquet, então um
   segundo replay de 200k sobre um Silver que já tinha 100k deixou **99.215 eventos atrás do
   watermark** na primeira tentativa (`late_dropped = 99.215`, descarte de 34%). O filtro de atrasados
