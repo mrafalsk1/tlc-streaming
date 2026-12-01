@@ -229,23 +229,29 @@ became rows. It is cumulative for the lab, unlike the throughput: a replay of al
 time inflates `late` and a replay of already-stored events inflates `duplicates`, both without any
 data problem.
 
-Measured on one 200k replay from an empty lab (`RATE=0`, six partitions, `local[2]`, 10 s trigger):
+Measured on the full replay from an empty lab: the whole TLC dataset (9,554,778 events, January to
+March 2024), six partitions, `local[2]`, 10 s trigger. The producer wrote every event with no rate
+limit (`RATE=0`) — 48,064 ev/s in 199 s — so Spark drained a backlog instead of following a live
+feed.
 
 | Metric | Value |
 |---|---|
-| Events consumed | 200,000 |
-| Throughput (start-to-start) | 5,445 ev/s (200,000 in 36.7 s, 5 micro-batches) |
-| Latency p50 / p95 | 24.0 s / 34.0 s |
-| Lag after the drain | 0 on every partition |
-| Discard | 1.49% (2,986 invalid; no late, duplicate or rejected) |
+| Events consumed | 9,554,778 |
+| Throughput (start-to-start) | 5,007 ev/s (9,554,778 in 1,908 s, 192 micro-batches) |
+| Latency p50 / p95 | 864 s / 1,628 s |
+| Lag after the drain | 0 on all six partitions |
+| Discard | 1.46% (139,357 invalid, 4 late, 2 duplicates, 0 rejected) |
 
-The throughput window opens at the first batch's database phase, not at the first event read, so
-the end-to-end rate of that run is lower than 5,445 ev/s. The latency is the queueing of the replay,
-not a steady-state floor: the producer wrote all
-200,000 events with no rate limit and Spark read the backlog in 40k-event micro-batches, so an
-event waited behind everything produced with it. `make reconcile` closes the same run — 200,000
-Bronze offset pairs = 197,014 stored + 2,986 invalid + 0 + 0 — and `dbt build` goes green on the
-197,014 valid trips (27 nodes).
+The throughput window opens at the first batch's database phase, not at the first event read, so the
+end-to-end rate of that run is lower than 5,007 ev/s. The latency is the queueing of this replay, not
+a steady-state floor: Spark read the backlog in 50k-event micro-batches while the producer was far
+ahead, so an event waited behind everything produced before it. The four late events and the two
+duplicates are the at-least-once edges of the same run — the late filter dropped events behind the
+previous batch's watermark, and the `trip_id` primary key dropped rows that were already stored —
+and Silver still ends with no repeated id. `make reconcile` closes the run — 9,554,778 Bronze offset
+pairs = 9,415,415 stored + 139,357 invalid + 4 late + 2 duplicates — and `dbt build` goes green on
+the 9,415,415 valid trips (27 nodes, `fct_trips_stream` = 9,415,415 rows, **US$ 259,530,372.42**,
+`agg_zone_hourly` = 240,699 rows).
 
 ## Gold (dbt)
 

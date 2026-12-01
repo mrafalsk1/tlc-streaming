@@ -630,33 +630,37 @@ lidos em três instantes diferentes. Cada número vem da camada que o possui:
   visto infla `late` e replay de eventos já gravados infla `duplicates` (99% de descarte sem nenhum
   dado errado), então o total sozinho engana.
 
-### Números medidos (replay de 200k, lab zerado)
+### Números medidos (replay completo, lab zerado)
 
 Lab recriado (`make clean` + `make bronze-reset` + `make up/topic/silver`), stream de pé, producer
-`RATE=0 LIMIT=200000`; 6 partições, `local[2]`, trigger de 10 s. Medição com o stream **drenado**.
+`RATE=0 LIMIT=0` sobre os três Parquet (9.554.778 eventos, jan–mar/2024); 6 partições, `local[2]`,
+trigger de 10 s. Medição com o stream **drenado**. O producer escreveu o dataset inteiro em 199 s
+(48.064 ev/s), então o Spark leu backlog, não um fluxo ao vivo.
 
 | Métrica | Valor |
 |---|---|
-| Eventos consumidos | 200.000 |
-| Throughput (start-to-start) | 5.445 ev/s (200.000 em 36,7 s, 5 micro-lotes) |
-| Latência p50 / p95 | 24,0 s / 34,0 s |
-| Lag depois do dreno | 0 em todas as 6 partições |
-| Descarte | 1,49% (2.986 inválidos; 0 atrasados, 0 duplicados, 0 rejeitados) |
+| Eventos consumidos | 9.554.778 |
+| Throughput (start-to-start) | 5.007 ev/s (9.554.778 em 1.908 s, 192 micro-lotes) |
+| Latência p50 / p95 | 864 s / 1.628 s |
+| Lag depois do dreno | 0 nas 6 partições |
+| Descarte | 1,46% (139.357 inválidos, 4 atrasados, 2 duplicados, 0 rejeitados) |
 
 A janela do throughput abre na fase de banco do primeiro lote, não na primeira leitura: o ritmo
-ponta a ponta desse run é **menor** que 5.445 ev/s, e o número publicado é o limite superior
-medido, não uma estimativa. Duas execuções seguidas dão exatamente os mesmos números (o estado não
-muda entre elas). O dreno fecha com `make reconcile`: **200.000 pares de offset no Bronze = 197.014
-gravados + 2.986 inválidos + 0 atrasados + 0 duplicados**, `silver.trip_events` com 200.000 linhas /
-200.000 `trip_id` distintos, 38.237 janelas somando 197.014 viagens. `dbt build`: **27 nós verdes**
-sobre 197.014 viagens válidas — `fct_trips_stream` 197.014 linhas / **US$ 6.016.472,96**;
-`agg_zone_hourly` **7.100 linhas** em 242 zonas. `pytest`: **81 passed** (17 novos em
-`tests/test_metrics.py`), `ruff` limpo.
+ponta a ponta desse run é **menor** que 5.007 ev/s. O replay de 200k que validou o script deu
+5.445 ev/s e p50/p95 de 24/34 s, com os mesmos números em duas execuções seguidas. O dreno fecha com
+`make reconcile`: **9.554.778 pares de offset no Bronze = 9.415.415 gravados + 139.357 inválidos + 4
+atrasados + 2 duplicados**, `silver.trip_events` com 9.554.772 linhas (= 9.415.415 + 139.357) e
+9.554.772 `trip_id` distintos, 1.373.037 janelas somando 9.415.415 viagens, Bronze em 1.152 Parquet.
+`dbt build`: **27 nós verdes** em 56 s sobre 9.415.415 viagens — `fct_trips_stream` 9.415.415 linhas /
+**US$ 259.530.372,42**; `agg_zone_hourly` **240.699 linhas**; `agg_payment_behavior` 5 linhas.
+`pytest`: **81 passed** (17 em `tests/test_metrics.py`), `ruff` limpo.
 
-A latência de 24 s é a fila desse replay, não um piso: o producer escreveu os 200.000 sem limite de
-taxa e o Spark leu o backlog em micro-lotes de ~40k, então cada evento esperou atrás dos que foram
-produzidos junto com ele. É o pior caso do lab (replay sem pausa); o número publicado é esse, com a
-ressalva de que um replay limitado por taxa mede outra coisa.
+A latência de 864 s (p95 1.628 s) é a fila desse replay, não um piso: o producer escreveu os 9,55M
+sem limite de taxa e o Spark leu o backlog em micro-lotes de 50k a ~5.000 ev/s, então cada evento
+esperou atrás dos que foram produzidos junto com ele. É o pior caso do lab (replay sem pausa). Os 4
+atrasados e os 2 duplicados são as bordas at-least-once do mesmo run: o filtro de atraso usa a
+watermark do lote anterior e a PK `trip_id` derrubou linhas já gravadas; nenhum `trip_id` repetido
+sobrou no Silver.
 
 ### O que doeu
 
