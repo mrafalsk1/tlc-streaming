@@ -149,13 +149,36 @@ def iter_rows(path: Path, chunk_rows: int = CHUNK_ROWS) -> Iterator[dict[str, An
         yield from chunk.to_pylist()
 
 
-def pace(started: float, sent: int, rate: float) -> None:
-    """Hold the pace at ``rate`` ev/s, sleeping only what is missing (``rate 0`` = no throttle)."""
-    if rate <= 0:
-        return
-    delay = started + sent / rate - time.monotonic()
-    if delay > 0.005:  # below this the sleep costs more than it helps
-        time.sleep(delay)
+class Pacer:
+    """Hold the pace at ``rate`` ev/s, sleeping only what is missing (``rate 0`` = no throttle).
+
+    ``reanchor`` starts a new clock that carries the count already sent: reading and sorting a month
+    must not become burst credit, and the messages already sent must not become a debt either — an
+    anchor that keeps the cumulative count makes the pacer sleep for ``sent / rate`` at every month
+    boundary instead of the missing fraction of a second.
+    """
+
+    def __init__(self, rate: float) -> None:
+        self.rate = rate
+        self._anchor: float | None = None
+        self._anchor_count = 0
+
+    def reanchor(self) -> None:
+        """Start a new anchor after the month was read and sorted."""
+        self._anchor = None
+
+    def wait(self, sent: int) -> None:
+        """Sleep until ``sent`` messages fit the pace of ``rate`` ev/s."""
+        if self.rate <= 0:
+            return
+        now = time.monotonic()
+        if self._anchor is None:
+            self._anchor = now
+            self._anchor_count = sent
+            return
+        delay = self._anchor + (sent - self._anchor_count) / self.rate - now
+        if delay > 0.005:  # below this the sleep costs more than it helps
+            time.sleep(delay)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -203,7 +226,7 @@ def run(args: argparse.Namespace) -> int:
     late_sent = 0
     skipped = 0
     started = time.monotonic()
-    paced_start: float | None = None
+    pacer = Pacer(args.rate)
     window_start = started
     window_count = 0
     last_event: dict[str, Any] | None = None
@@ -215,7 +238,7 @@ def run(args: argparse.Namespace) -> int:
                 break
             log.info("replay %s", path.name)
             # reading/sorting each month does not become pacing credit (a burst at the boundary)
-            paced_start = None
+            pacer.reanchor()
             for row in iter_rows(path):
                 if args.limit and sent >= args.limit:
                     break
@@ -237,10 +260,8 @@ def run(args: argparse.Namespace) -> int:
                     send(build_dirty_event(event, dirty_sent, datetime.now(UTC)))
                     dirty_sent += 1
                 producer.poll(0)  # serve delivery callbacks (does not drain the produce queue)
-                if paced_start is None:
-                    # anchor after the first send: sorting the month does not become burst credit
-                    paced_start = time.monotonic()
-                pace(paced_start, sent + dupes_sent + dirty_sent, args.rate)
+                # anchor after the first send: sorting the month does not become burst credit
+                pacer.wait(sent + dupes_sent + dirty_sent)
 
                 now = time.monotonic()
                 if now - window_start >= args.log_every:

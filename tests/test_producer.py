@@ -1,4 +1,4 @@
-"""Replay tests: ordering, pacing (`pace`), injection flags and run accounting."""
+"""Replay tests: ordering, pacing (`Pacer`), injection flags and run accounting."""
 
 from __future__ import annotations
 
@@ -55,17 +55,43 @@ def test_iter_rows_orders_by_pickup(tmp_path: Path) -> None:
 
 def test_pace_sleeps_only_the_remaining_time(monkeypatch: pytest.MonkeyPatch) -> None:
     slept: list[float] = []
-    monkeypatch.setattr(time, "monotonic", lambda: 100.5)
+    clock = [100.5]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(time, "sleep", slept.append)
 
-    replay.pace(started=100.0, sent=10, rate=10.0)  # deadline 101.0
-    assert slept == [pytest.approx(0.5)]
+    pacer = replay.Pacer(rate=10.0)
+    pacer.wait(10)  # anchor at 100.5 with 10 messages on the clock
+    assert slept == []
+
+    clock[0] = 100.9
+    pacer.wait(15)  # deadline 101.0: 0.1 s left
+    assert slept == [pytest.approx(0.1)]
 
     slept.clear()
-    replay.pace(started=100.0, sent=3, rate=10.0)  # deadline 100.3: already passed, no sleep
-    replay.pace(started=100.0, sent=10_000, rate=0.0)  # no throttle
-    replay.pace(started=100.0, sent=504, rate=1_000.0)  # 4 ms left: no sleep
+    clock[0] = 102.0
+    pacer.wait(16)  # deadline 101.1: already passed
+    replay.Pacer(rate=0.0).wait(10_000)  # no throttle
+    replay.Pacer(rate=1_000.0).wait(0)  # anchor only
     assert slept == []
+
+
+def test_pacer_reanchor_does_not_owe_the_messages_already_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new month starts at the pace of the rate, not paying again for everything already sent."""
+    slept: list[float] = []
+    clock = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", slept.append)
+
+    pacer = replay.Pacer(rate=2.0)
+    pacer.wait(1_481_701)  # end of the first month
+    pacer.reanchor()  # the next month is read and sorted, then replayed
+    clock[0] = 5.0  # the sort is not pacing credit
+    pacer.wait(1_481_702)  # first send of the new month: anchor, no sleep
+    pacer.wait(1_481_703)  # half a second at 2 ev/s
+    assert slept == [pytest.approx(0.5)]
+    assert max(slept) < 1.0  # the old anchor slept 1_481_702 / 2 = 740_851 s here
 
 
 @pytest.mark.parametrize("flag", ["--rate", "--limit", "--dupes", "--dirty", "--late-seconds"])
