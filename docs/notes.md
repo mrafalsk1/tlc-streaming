@@ -662,6 +662,31 @@ atrasados e os 2 duplicados são as bordas at-least-once do mesmo run: o filtro 
 watermark do lote anterior e a PK `trip_id` derrubou linhas já gravadas; nenhum `trip_id` repetido
 sobrou no Silver.
 
+### Números medidos (replay limitado por taxa)
+
+Lab zerado de novo, producer `RATE=500 LIMIT=4000000`: os primeiros 4.000.000 eventos do dataset,
+o recorte que cabe em ~2h13 — a taxa fixa sobre 9,55M levaria 5h18. O run **cruza a borda de
+janeiro em 2.964.625 eventos**, que é exatamente onde o `Pacer` antigo parava, e segue com `sent`
+monotônico a 500 ev/s até o fim.
+
+| Métrica | Valor |
+|---|---|
+| Eventos consumidos | 4.000.000 |
+| Throughput (start-to-start) | 500 ev/s (4.000.000 em 7.999 s, 801 micro-lotes) |
+| Latência p50 / p95 | 6,0 s / 10,0 s |
+| Lag depois do dreno | 0 nas 6 partições |
+| Descarte | 1,29% (51.637 inválidos, 2 atrasados, 1 duplicado, 0 rejeitados) |
+
+`make reconcile`: 4.000.000 pares de offset no Bronze = 3.948.360 gravados + 51.637 inválidos + 2
+atrasados + 1 duplicado; `silver.trip_events` com 3.999.997 linhas (3.948.360 válidas) e nenhum
+`trip_id` repetido; Bronze com 4.000.000 linhas em 4.806 Parquet e 0 par `(partition, offset)`
+duplicado; `dbt build` 27 nós verdes em 14 s (incremental sobre tabela já carregada).
+
+A taxa muda o que a medida quer dizer: com o producer seguindo um feed ao vivo, o evento espera o
+trigger de 10 s, não o backlog — por isso p50 de 6 s aqui contra 864 s no replay sem freio. O
+descarte de 1,29% é quase todo `invalid` do próprio TLC (51.637); as bordas at-least-once somam 3
+eventos (2 atrasados, 1 duplicado) em 4M, contra 6 em 9,55M no replay sem freio.
+
 ### O que doeu
 
 - O replay com `--rate` travou por 5.927 s depois do primeiro mês: o pacer re-ancorava no começo de

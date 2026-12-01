@@ -253,6 +253,27 @@ pairs = 9,415,415 stored + 139,357 invalid + 4 late + 2 duplicates — and `dbt 
 the 9,415,415 valid trips (27 nodes, `fct_trips_stream` = 9,415,415 rows, **US$ 259,530,372.42**,
 `agg_zone_hourly` = 240,699 rows).
 
+Measured again with the producer pacing itself (`RATE=500`) instead of writing as fast as it can,
+over the first 4,000,000 events of the dataset — enough to cross the January/February boundary at
+2,964,625 events. Lab zeroed before the run, same six partitions, same 10 s trigger, metrics read
+after the drain.
+
+| Metric | Value |
+|---|---|
+| Events consumed | 4,000,000 |
+| Throughput (start-to-start) | 500 ev/s (4,000,000 in 7,999 s, 801 micro-batches) |
+| Latency p50 / p95 | 6.0 s / 10.0 s |
+| Lag after the drain | 0 on all six partitions |
+| Discard | 1.29% (51,637 invalid, 2 late, 1 duplicates, 0 rejected) |
+
+Pacing changes what the numbers mean, so the two runs answer different questions: here the producer
+follows a live feed, and an event waits for the next trigger rather than for a backlog — p50 falls
+from 864 s to 6 s and the rate is the producer's, not Spark's ceiling. The 4M subset is not
+comparable in total with the unthrottled replay above. `make reconcile` closes it with 4,000,000
+Bronze offset pairs = 3,948,360 stored + 51,637 invalid + 2 late + 1 duplicates, the 4M topic
+watermarks match the Bronze position on every partition, and `dbt build` stays green (27 nodes) in
+14 s over 3,999,997 Silver rows.
+
 ## Gold (dbt)
 
 `make dbt-build` builds the Gold layer on Postgres 5434: the `taxi_zone_lookup` seed (265 zones, the
