@@ -31,6 +31,19 @@ dbt (Gold) → dim_zones, fct_trips_stream (incremental by trip_id),
 
 ## Running it
 
+From a clean clone, the short path is a 20k-event replay that drains and exits:
+
+```bash
+make up deps silver jars topic            # infra, venv, Silver DDL, Kafka connector, trips.raw
+make produce                              # 20k events at 500 ev/s (RATE=0 LIMIT=0 for the whole dataset)
+make stream STREAM_ARGS=--available-now   # drains the topic into Bronze and Silver, then exits
+make reconcile                            # Bronze x Silver x counters
+make dbt-build                            # Gold: seed, models and data tests
+```
+
+`make jars` is the only step that needs network, and only the first time (the connector lands in
+`jars/`); after that the lab runs offline. The full command list:
+
 ```bash
 make up      # redpanda (9092), console (8081), postgres (5434)
 make deps    # python 3.12 venv + pinned requirements (uv)
