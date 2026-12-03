@@ -31,18 +31,22 @@ dbt (Gold) → dim_zones, fct_trips_stream (incremental by trip_id),
 
 ## Running it
 
-From a clean clone, the short path is a 20k-event replay that drains and exits:
+The short path is a 20k-event replay that drains and exits. It needs Docker, `uv`, JDK 21 and the
+TLC Parquet, which the producer reads from `RAW_DIR` (default `~/projetos/tlc-elt/data/raw`, the
+sibling project; `make produce RAW_DIR=<dir>` points it elsewhere — `tlc-elt`'s `make seed`
+downloads the three months):
 
 ```bash
-make up deps silver jars topic            # infra, venv, Silver DDL, Kafka connector, trips.raw
+make up                                   # redpanda (9092), console (8081), postgres (5434)
+make deps silver jars topic               # venv, Silver DDL, Kafka connector, trips.raw
 make produce                              # 20k events at 500 ev/s (RATE=0 LIMIT=0 for the whole dataset)
 make stream STREAM_ARGS=--available-now   # drains the topic into Bronze and Silver, then exits
 make reconcile                            # Bronze x Silver x counters
 make dbt-build                            # Gold: seed, models and data tests
 ```
 
-`make jars` is the only step that needs network, and only the first time (the connector lands in
-`jars/`); after that the lab runs offline. The full command list:
+The first `make up`, `make deps` and `make jars` need network (Docker images, PyPI and the Kafka
+connector); after that the lab runs offline. The main targets:
 
 ```bash
 make up      # redpanda (9092), console (8081), postgres (5434)
@@ -284,8 +288,8 @@ follows a live feed, and an event waits for the next trigger rather than for a b
 from 864 s to 6 s and the rate is the producer's, not Spark's ceiling. The 4M subset is not
 comparable in total with the unthrottled replay above. `make reconcile` closes it with 4,000,000
 Bronze offset pairs = 3,948,360 stored + 51,637 invalid + 2 late + 1 duplicates, the 4M topic
-watermarks match the Bronze position on every partition, and `dbt build` stays green (27 nodes) in
-14 s over 3,999,997 Silver rows.
+watermarks match the Bronze position on every partition, and an incremental `dbt build` stays green
+(27 nodes) in 14 s over 3,999,997 Silver rows.
 
 ## Gold (dbt)
 
