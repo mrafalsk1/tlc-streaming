@@ -131,7 +131,7 @@ def resolve_files(args: argparse.Namespace) -> list[Path]:
     else:
         files = sorted(args.raw_dir.glob("yellow_tripdata_*.parquet"))
     if not files:
-        raise SystemExit(f"no Parquet in {args.raw_dir} (use --files or TLC_RAW_DIR)")
+        raise SystemExit(f"no Parquet in {args.raw_dir} (use --files, --raw-dir or TLC_RAW_DIR)")
     return files
 
 
