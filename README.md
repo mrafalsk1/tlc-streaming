@@ -33,8 +33,8 @@ dbt (Gold) → dim_zones, fct_trips_stream (incremental by trip_id),
 
 The short path is a 20k-event replay that drains and exits. It needs Docker, `uv`, JDK 21 and the
 TLC Parquet, which the producer reads from `RAW_DIR` (default `~/projetos/tlc-elt/data/raw`, the
-sibling project; `make produce RAW_DIR=<dir>` points it elsewhere — `tlc-elt`'s `make seed`
-downloads the three months):
+sibling project; `make produce RAW_DIR=<dir>` points it elsewhere — in a `tlc-elt` clone, `make up`
+then `make seed` downloads the three months):
 
 ```bash
 make up                                   # redpanda (9092), console (8081), postgres (5434)
